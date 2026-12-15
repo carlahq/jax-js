@@ -546,84 +546,93 @@ function pipelineSubmit(
 ) {
   const { data: pipelines, source } = exe;
   const commandEncoder = device.createCommandEncoder();
-  for (const { pipeline, ...shader } of pipelines) {
-    if (
-      inputs.length !== shader.numInputs ||
-      outputs.length !== shader.numOutputs
-    ) {
-      throw new Error(
-        `webgpu: expected ${shader.numInputs} inputs and ${shader.numOutputs} outputs, ` +
-          `got ${inputs.length} inputs and ${outputs.length} outputs`,
-      );
-    }
+  const ephemeralUniforms: GPUBuffer[] = [];
+  try {
+    for (const { pipeline, ...shader } of pipelines) {
+      if (
+        inputs.length !== shader.numInputs ||
+        outputs.length !== shader.numOutputs
+      ) {
+        throw new Error(
+          `webgpu: expected ${shader.numInputs} inputs and ${shader.numOutputs} outputs, ` +
+            `got ${inputs.length} inputs and ${outputs.length} outputs`,
+        );
+      }
 
-    if (shader.clearOutputs) {
-      for (const output of outputs) commandEncoder.clearBuffer(output);
-    }
+      if (shader.clearOutputs) {
+        for (const output of outputs) commandEncoder.clearBuffer(output);
+      }
 
-    const filteredPasses = shader.passes.filter(({ grid }) => prod(grid) > 0);
-    if (filteredPasses.length === 0) continue; // No work to do.
+      const filteredPasses = shader.passes.filter(({ grid }) => prod(grid) > 0);
+      if (filteredPasses.length === 0) continue; // No work to do.
 
-    const slot = maybeAcquireTracingSlot(device);
-    const bindGroup = device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [
-        ...inputs.map((buffer, i) => ({
-          binding: i,
-          resource: { buffer },
-        })),
-        ...outputs.map((buffer, i) => ({
-          binding: inputs.length + i,
-          resource: { buffer },
-        })),
-      ],
-    });
-
-    let uniformBindGroup: GPUBindGroup | null = null;
-    let uniformAlignment = 0;
-    if (shader.hasUniform) {
-      // This shader requires uniforms, create a shared buffer with uniform
-      // values for each pass of the shader (use dynamic offsets).
-      const uniforms = filteredPasses.map(({ uniform }) => uniform!);
-      const [uniformBuffer, alignment] = combineUniforms(device, uniforms);
-      uniformAlignment = alignment;
-      uniformBindGroup = device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(1),
+      const slot = maybeAcquireTracingSlot(device);
+      const bindGroup = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: uniformBuffer, size: alignment } },
+          ...inputs.map((buffer, i) => ({
+            binding: i,
+            resource: { buffer },
+          })),
+          ...outputs.map((buffer, i) => ({
+            binding: inputs.length + i,
+            resource: { buffer },
+          })),
         ],
       });
-    }
 
-    for (let i = 0; i < filteredPasses.length; i++) {
-      const { grid } = filteredPasses[i];
-      let timestampWrites: GPUComputePassTimestampWrites | undefined;
-      if (slot) {
-        const isFirst = i === 0;
-        const isLast = i === filteredPasses.length - 1;
-        if (isFirst || isLast) {
-          timestampWrites = {
-            querySet: slot.batch.querySet,
-            ...(isFirst ? { beginningOfPassWriteIndex: slot.beginIndex } : {}),
-            ...(isLast ? { endOfPassWriteIndex: slot.endIndex } : {}),
-          };
+      let uniformBindGroup: GPUBindGroup | null = null;
+      let uniformAlignment = 0;
+      if (shader.hasUniform) {
+        // This shader requires uniforms, create a shared buffer with uniform
+        // values for each pass of the shader (use dynamic offsets).
+        const uniforms = filteredPasses.map(({ uniform }) => uniform!);
+        const [uniformBuffer, alignment] = combineUniforms(device, uniforms);
+        if (shader.destroyUniformAfterSubmit) {
+          ephemeralUniforms.push(uniformBuffer);
         }
+        uniformAlignment = alignment;
+        uniformBindGroup = device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(1),
+          entries: [
+            { binding: 0, resource: { buffer: uniformBuffer, size: alignment } },
+          ],
+        });
       }
-      const passEncoder = commandEncoder.beginComputePass({ timestampWrites });
-      passEncoder.setPipeline(pipeline);
-      passEncoder.setBindGroup(0, bindGroup);
-      if (uniformBindGroup)
-        passEncoder.setBindGroup(1, uniformBindGroup, [i * uniformAlignment]);
-      passEncoder.dispatchWorkgroups(grid[0], grid[1]);
-      passEncoder.end();
+
+      for (let i = 0; i < filteredPasses.length; i++) {
+        const { grid } = filteredPasses[i];
+        let timestampWrites: GPUComputePassTimestampWrites | undefined;
+        if (slot) {
+          const isFirst = i === 0;
+          const isLast = i === filteredPasses.length - 1;
+          if (isFirst || isLast) {
+            timestampWrites = {
+              querySet: slot.batch.querySet,
+              ...(isFirst ? { beginningOfPassWriteIndex: slot.beginIndex } : {}),
+              ...(isLast ? { endOfPassWriteIndex: slot.endIndex } : {}),
+            };
+          }
+        }
+        const passEncoder = commandEncoder.beginComputePass({ timestampWrites });
+        passEncoder.setPipeline(pipeline);
+        passEncoder.setBindGroup(0, bindGroup);
+        if (uniformBindGroup)
+          passEncoder.setBindGroup(1, uniformBindGroup, [i * uniformAlignment]);
+        passEncoder.dispatchWorkgroups(grid[0], grid[1], grid[2] ?? 1);
+        passEncoder.end();
+      }
+
+      if (slot) {
+        recordTrace(device, slot, source, filteredPasses.length, shader.code);
+      }
     }
 
-    if (slot) {
-      recordTrace(device, slot, source, filteredPasses.length, shader.code);
-    }
+    device.queue.submit([commandEncoder.finish()]);
+  } finally {
+    // Submitted commands retain their resources; destroy prevents retention leaks.
+    for (const buffer of ephemeralUniforms) buffer.destroy();
   }
-
-  device.queue.submit([commandEncoder.finish()]);
 }
 
 function combineUniforms(

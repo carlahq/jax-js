@@ -17,6 +17,7 @@ import {
   ScatterOp,
   type ScatterParams,
 } from "../../routine";
+import { getWebGPURoutineFactory } from "../../routineRegistry";
 import { View } from "../../shape";
 import { findPow2, prod, range } from "../../utils";
 
@@ -1355,6 +1356,10 @@ export function createRoutineShader(
   device: GPUDevice,
   routine: Routine,
 ): ShaderInfo[] {
+  const customFactory = getWebGPURoutineFactory(routine.name);
+  if (customFactory) {
+    return customFactory(device, routine.type, routine.params);
+  }
   switch (routine.name) {
     case Routines.Sort:
       return createSort(device, routine.type);

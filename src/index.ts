@@ -7,7 +7,15 @@ import {
   getWebGPUDevice,
   init,
 } from "./backend";
+import type { ShaderInfo } from "./backend/webgpu/codegen";
+import {
+  type CustomRoutineCallable,
+  type CustomRoutineOutputSpec,
+  type CustomRoutineSpec,
+  registerCustomRoutine,
+} from "./customRoutine";
 import { Array, ArrayLike } from "./frontend/array";
+import { type AbstractValue } from "./frontend/core";
 import * as jaxprModule from "./frontend/jaxpr";
 import { ClosedJaxpr, Jaxpr, OwnedFunction } from "./frontend/jaxpr";
 import * as jvpModule from "./frontend/jvp";
@@ -18,6 +26,11 @@ import * as nn from "./library/nn";
 import * as numpy from "./library/numpy";
 import * as random from "./library/random";
 import * as scipySpecial from "./library/scipy-special";
+import type { RoutineType } from "./routine";
+import {
+  type CustomWebGPURoutineShaderFactory,
+  registerWebGPURoutine,
+} from "./routineRegistry";
 import { startTrace, stopTrace } from "./tracing";
 import * as tree from "./tree";
 import type { JsTree, JsTreeDef, MapJsTree } from "./tree";
@@ -28,7 +41,12 @@ import "./polyfills";
 export {
   init,
   Array,
+  type AbstractValue,
   ClosedJaxpr,
+  type CustomRoutineCallable,
+  type CustomRoutineOutputSpec,
+  type CustomRoutineSpec,
+  type CustomWebGPURoutineShaderFactory,
   defaultDevice,
   type Device,
   devices,
@@ -42,8 +60,12 @@ export {
   type OwnedFunction,
   getWebGPUDevice,
   random,
+  registerCustomRoutine,
+  registerWebGPURoutine,
+  type RoutineType,
   setDebug,
   scipySpecial,
+  type ShaderInfo,
   tree,
 };
 

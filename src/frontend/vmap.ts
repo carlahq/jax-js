@@ -38,6 +38,7 @@ import {
 } from "../tree";
 import { ClosedJaxpr, Jaxpr, jaxprAsFun, makeJaxpr } from "./jaxpr";
 import { jvp } from "./jvp";
+import { getCustomVmapRule } from "../routineRegistry";
 
 function mappedAval(batchDim: number, aval: AbstractValue) {
   const shape = [...aval.shape];
@@ -128,7 +129,7 @@ class BatchTrace extends Trace {
     params: PrimitiveParams<P>,
   ): BatchTracer[] {
     const [valsIn, bdimsIn] = unzip2(tracers.map((t) => [t.val, t.batchDim]));
-    const vmapRule = vmapRules[primitive];
+    const vmapRule = vmapRules[primitive] ?? getCustomVmapRule(primitive);
     if (vmapRule === undefined) {
       throw new Error(`No vmap rule for: ${primitive}`);
     }

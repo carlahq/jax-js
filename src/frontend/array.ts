@@ -629,7 +629,7 @@ export class Array extends Tracer {
   }
 
   /** Apply an operation with custom lowering to this array. */
-  static #routine<P extends Primitive>(prim: P): ImplRule<P> {
+  static _routine<P extends Primitive>(prim: P): ImplRule<P> {
     return (arrays: Array[], params: PrimitiveParams<P>) => {
       const { backend, committed } = Array.#computeBackend(prim, arrays);
       for (const ar of arrays) ar.#realize();
@@ -1179,14 +1179,14 @@ export class Array extends Tracer {
       [Primitive.Pad]([x], { width }) {
         return [x.#reshape(x.#st.pad(width))];
       },
-      [Primitive.Sort]: Array.#routine(Primitive.Sort),
-      [Primitive.Argsort]: Array.#routine(Primitive.Argsort),
-      [Primitive.Scatter]: Array.#routine(Primitive.Scatter),
-      [Primitive.TriangularSolve]: Array.#routine(Primitive.TriangularSolve),
-      [Primitive.Cholesky]: Array.#routine(Primitive.Cholesky),
-      [Primitive.LU]: Array.#routine(Primitive.LU),
-      [Primitive.JacobiEigh]: Array.#routine(Primitive.JacobiEigh),
-      [Primitive.Fft]: Array.#routine(Primitive.Fft),
+      [Primitive.Sort]: Array._routine(Primitive.Sort),
+      [Primitive.Argsort]: Array._routine(Primitive.Argsort),
+      [Primitive.Scatter]: Array._routine(Primitive.Scatter),
+      [Primitive.TriangularSolve]: Array._routine(Primitive.TriangularSolve),
+      [Primitive.Cholesky]: Array._routine(Primitive.Cholesky),
+      [Primitive.LU]: Array._routine(Primitive.LU),
+      [Primitive.JacobiEigh]: Array._routine(Primitive.JacobiEigh),
+      [Primitive.Fft]: Array._routine(Primitive.Fft),
       [Primitive.Jit](args, { jaxpr }) {
         if (jaxpr.inBinders.length !== args.length) {
           throw new Error(
@@ -1423,7 +1423,12 @@ class EvalTrace extends Trace {
     tracers: Array[],
     params: PrimitiveParams<P>,
   ): Tracer[] {
-    return implRules[primitive](tracers, params);
+    const rule = implRules[primitive];
+    if (rule) return rule(tracers, params);
+    if (routinePrimitives.has(primitive)) {
+      return Array._routine(primitive)(tracers, params);
+    }
+    throw new TypeError(`No implementation rule for primitive ${primitive}`);
   }
 }
 

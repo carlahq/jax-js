@@ -57,6 +57,7 @@ import {
 } from "./core";
 import { ClosedJaxpr, Jaxpr, jaxprAsFun, makeJaxpr } from "./jaxpr";
 import { moveaxis } from "./vmap";
+import { getCustomJvpRule } from "../routineRegistry";
 
 class JVPTracer extends Tracer {
   constructor(
@@ -102,7 +103,8 @@ class JVPTrace extends Trace {
     const [primalsIn, tangentsIn] = unzip2(
       tracers.map((x) => [x.primal, x.tangent]),
     );
-    const jvpRule: JvpRule<P> | undefined = jvpRules[primitive];
+    const jvpRule: JvpRule<P> | undefined =
+      jvpRules[primitive] ?? (getCustomJvpRule(primitive) as JvpRule<P> | undefined);
     if (jvpRule === undefined) {
       throw new Error(`No JVP rule for: ${primitive}`);
     }

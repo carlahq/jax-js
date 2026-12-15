@@ -1,4 +1,4 @@
-import { type Device, numpy as np } from "@jax-js/jax";
+import { type Device, numpy as np } from "../src/index";
 import { expect } from "vitest";
 
 expect.extend({
