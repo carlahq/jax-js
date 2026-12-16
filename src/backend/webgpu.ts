@@ -566,19 +566,20 @@ function pipelineSubmit(
       const filteredPasses = shader.passes.filter(({ grid }) => prod(grid) > 0);
       if (filteredPasses.length === 0) continue; // No work to do.
 
+      const skip = shader.skipInputBindings ? new Set(shader.skipInputBindings) : null;
+      const entries: GPUBindGroupEntry[] = [];
+      let binding = 0;
+      for (let i = 0; i < inputs.length; i++) {
+        if (skip?.has(i)) continue;
+        entries.push({ binding: binding++, resource: { buffer: inputs[i] } });
+      }
+      for (const buffer of outputs) {
+        entries.push({ binding: binding++, resource: { buffer } });
+      }
       const slot = maybeAcquireTracingSlot(device);
       const bindGroup = device.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
-        entries: [
-          ...inputs.map((buffer, i) => ({
-            binding: i,
-            resource: { buffer },
-          })),
-          ...outputs.map((buffer, i) => ({
-            binding: inputs.length + i,
-            resource: { buffer },
-          })),
-        ],
+        entries,
       });
 
       let uniformBindGroup: GPUBindGroup | null = null;
@@ -680,14 +681,15 @@ class ShaderPipelineCache {
   }
 
   #getLayout(shader: ShaderInfo): GPUPipelineLayout {
+    const boundInputs = shader.numInputs - (shader.skipInputBindings?.length ?? 0);
     if (
-      shader.numInputs + shader.numOutputs >
+      boundInputs + shader.numOutputs >
       this.device.limits.maxStorageBuffersPerShaderStage
     ) {
       // This is a hard limit in WebGPU. All platforms have at least 8 storage
       // buffers per shader stage, and >99% support 10. If you pass more than this
       // many inputs then you risk running into this limit.
-      const actual = shader.numInputs + shader.numOutputs;
+      const actual = boundInputs + shader.numOutputs;
       const max = this.device.limits.maxStorageBuffersPerShaderStage;
       throw new Error(
         `Too many buffers (${actual}) for WebGPU pipeline (max: ${max})`,
@@ -695,11 +697,11 @@ class ShaderPipelineCache {
     }
     const bindGroupLayouts: GPUBindGroupLayout[] = [
       this.device.createBindGroupLayout({
-        entries: range(shader.numInputs + shader.numOutputs).map((i) => ({
+        entries: range(boundInputs + shader.numOutputs).map((i) => ({
           binding: i,
           visibility: GPUShaderStage.COMPUTE,
           buffer: {
-            type: i < shader.numInputs ? "read-only-storage" : "storage",
+            type: i < boundInputs ? "read-only-storage" : "storage",
           },
         })),
       }),

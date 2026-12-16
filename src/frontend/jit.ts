@@ -12,6 +12,7 @@ import {
 import { Backend, Slot } from "../backend";
 import { PPrint } from "../pprint";
 import { Routine } from "../routine";
+import { getRoutineInPlaceOutputs } from "../routineRegistry";
 import { Pair, ShapeTracker, unravelAlu } from "../shape";
 import {
   DEBUG,
@@ -322,13 +323,21 @@ export function jitCompile(backend: Backend, jaxpr: Jaxpr): JitProgram {
           inputs.push(builder.pushLit(input));
         }
       }
+      const inPlace = getRoutineInPlaceOutputs(eqn.primitive);
       const outputs: JitId[] = [];
-      for (const outVar of eqn.outBinders) {
-        const outId = builder.pushBuffer(
-          outVar.aval.size * byteWidth(outVar.aval.dtype),
-        );
-        outputs.push(outId);
-        ctx.set(outVar, { type: "imm", arg: outId });
+      for (const [outIdx, outVar] of eqn.outBinders.entries()) {
+        const aliasInput = inPlace?.[outIdx];
+        if (aliasInput !== undefined) {
+          const outId = inputs[aliasInput];
+          outputs.push(outId);
+          ctx.set(outVar, { type: "imm", arg: outId });
+        } else {
+          const outId = builder.pushBuffer(
+            outVar.aval.size * byteWidth(outVar.aval.dtype),
+          );
+          outputs.push(outId);
+          ctx.set(outVar, { type: "imm", arg: outId });
+        }
       }
       builder.pushRoutine(routine, inputs, outputs);
       continue;

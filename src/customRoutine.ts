@@ -18,6 +18,7 @@ import {
   CustomWebGPURoutineShaderFactory,
   registerCustomJvpRule,
   registerCustomVmapRule,
+  registerRoutineInPlaceOutputs,
   registerWebGPURoutine,
 } from "./routineRegistry";
 
@@ -38,6 +39,7 @@ export interface CustomRoutineSpec<Params = Record<string, never>> {
   ) => (ShapedArray | CustomRoutineOutputSpec)[];
   webgpuShader: CustomWebGPURoutineShaderFactory;
   validateInputs?: (args: TracerValue[], params: Params) => void;
+  inPlaceOutputs?: Record<number, number>;
   webgpuOnly?: boolean;
   webgpuOnlyError?: string;
   vmapRule?: CustomVmapRule;
@@ -84,6 +86,9 @@ export function registerCustomRoutine<
     );
 
   registerWebGPURoutine(spec.routine, spec.webgpuShader);
+  if (spec.inPlaceOutputs) {
+    registerRoutineInPlaceOutputs(spec.primitive, spec.inPlaceOutputs);
+  }
 
   registerCustomVmapRule(
     spec.primitive,

@@ -12,6 +12,7 @@ export interface ShaderInfo {
   hasUniform: boolean;
   clearOutputs?: boolean; // Zero-fill output buffers before the first pass.
   destroyUniformAfterSubmit?: boolean; // Release ephemeral uniform buffer immediately after submit.
+  skipInputBindings?: number[]; // Input indices already bound via in-place output aliasing.
   passes: {
     grid: [number, number] | [number, number, number]; // Grid size (number of workgroups) in x, y, and optional z.
     uniform?: Uint8Array<ArrayBuffer>; // Optional uniform value.
