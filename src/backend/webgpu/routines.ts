@@ -1414,6 +1414,134 @@ export function createMixedDotShader(
         ? `f32(b[${idxExpr}])`
         : `b[${idxExpr}]`;
 
+  const use4x4 =
+    m >= 32 &&
+    n >= 32 &&
+    (!device.limits ||
+      (device.limits.maxComputeWorkgroupSizeX >= 16 &&
+        device.limits.maxComputeWorkgroupSizeY >= 16 &&
+        device.limits.maxComputeInvocationsPerWorkgroup >= 256));
+
+  if (use4x4) {
+    const BM = 64;
+    const BN = 64;
+    const BK = 16;
+    const K_VECS = BK / 4; // 4
+    const gridX = Math.ceil(n / BN);
+    const gridY = Math.ceil(m / BM);
+    const gridZ = Math.max(1, batches);
+
+    const code = `
+${needsEnableF16 ? "enable f16;\n" : ""}${headerWgsl}
+
+@group(0) @binding(0) var<storage, read> a: array<${lhsStorageTy}>;
+@group(0) @binding(1) var<storage, read> b: array<${rhsStorageTy}>;
+@group(0) @binding(2) var<storage, read_write> result: array<${outStorageTy}>;
+
+const M: u32 = ${m}u;
+const K: u32 = ${k}u;
+const N: u32 = ${n}u;
+const BM: u32 = ${BM}u;
+const BN: u32 = ${BN}u;
+const BK: u32 = ${BK}u;
+const K_VECS: u32 = ${K_VECS}u;
+
+var<workgroup> tileA: array<array<vec4<f32>, ${K_VECS}>, ${BM}>;
+var<workgroup> tileB: array<array<vec2<f32>, ${BN}>, ${2 * K_VECS}>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let batch = wg.z;
+  let mBase = wg.y * BM;
+  let nBase = wg.x * BN;
+  let li = lid.y * 16u + lid.x;
+  let aBatch = batch * M * K;
+  let bBatch = batch * K * N;
+
+  var acc: array<f32, 16>;
+  let numTiles = (K + BK - 1u) / BK;
+  for (var kt: u32 = 0u; kt < numTiles; kt++) {
+    let kBase = kt * BK;
+    let ar = li / K_VECS;
+    let ac4 = li % K_VECS;
+    let am = mBase + ar;
+    let ak = kBase + ac4 * 4u;
+    var aWord = vec4<f32>(0.0);
+    if (am < M) {
+      let aRow = aBatch + am * K;
+      if (ak + 0u < K) { aWord[0u] = ${readLhs("aRow + ak + 0u")}; }
+      if (ak + 1u < K) { aWord[1u] = ${readLhs("aRow + ak + 1u")}; }
+      if (ak + 2u < K) { aWord[2u] = ${readLhs("aRow + ak + 2u")}; }
+      if (ak + 3u < K) { aWord[3u] = ${readLhs("aRow + ak + 3u")}; }
+    }
+    tileA[ar][ac4] = aWord;
+
+    let bc = li % BN;
+    let br4 = li / BN;
+    let bn = nBase + bc;
+    let bk = kBase + br4 * 4u;
+    var bWord = vec4<f32>(0.0);
+    if (bn < N) {
+      if (bk + 0u < K) { bWord[0u] = ${readRhs(rhsTransposed ? "bBatch + bn * K + bk + 0u" : "bBatch + (bk + 0u) * N + bn")}; }
+      if (bk + 1u < K) { bWord[1u] = ${readRhs(rhsTransposed ? "bBatch + bn * K + bk + 1u" : "bBatch + (bk + 1u) * N + bn")}; }
+      if (bk + 2u < K) { bWord[2u] = ${readRhs(rhsTransposed ? "bBatch + bn * K + bk + 2u" : "bBatch + (bk + 2u) * N + bn")}; }
+      if (bk + 3u < K) { bWord[3u] = ${readRhs(rhsTransposed ? "bBatch + bn * K + bk + 3u" : "bBatch + (bk + 3u) * N + bn")}; }
+    }
+    tileB[2u * br4][bc] = bWord.xy;
+    tileB[2u * br4 + 1u][bc] = bWord.zw;
+
+    workgroupBarrier();
+
+    let aRow = lid.y * 4u;
+    let bCol = lid.x;
+    for (var kv: u32 = 0u; kv < K_VECS; kv++) {
+      let a0 = tileA[aRow + 0u][kv];
+      let a1 = tileA[aRow + 1u][kv];
+      let a2 = tileA[aRow + 2u][kv];
+      let a3 = tileA[aRow + 3u][kv];
+
+      let b0 = vec4<f32>(tileB[2u * kv][bCol + 0u], tileB[2u * kv + 1u][bCol + 0u]);
+      let b1 = vec4<f32>(tileB[2u * kv][bCol + 16u], tileB[2u * kv + 1u][bCol + 16u]);
+      let b2 = vec4<f32>(tileB[2u * kv][bCol + 32u], tileB[2u * kv + 1u][bCol + 32u]);
+      let b3 = vec4<f32>(tileB[2u * kv][bCol + 48u], tileB[2u * kv + 1u][bCol + 48u]);
+
+      acc[0u] += dot(a0, b0); acc[1u] += dot(a0, b1); acc[2u] += dot(a0, b2); acc[3u] += dot(a0, b3);
+      acc[4u] += dot(a1, b0); acc[5u] += dot(a1, b1); acc[6u] += dot(a1, b2); acc[7u] += dot(a1, b3);
+      acc[8u] += dot(a2, b0); acc[9u] += dot(a2, b1); acc[10u] += dot(a2, b2); acc[11u] += dot(a2, b3);
+      acc[12u] += dot(a3, b0); acc[13u] += dot(a3, b1); acc[14u] += dot(a3, b2); acc[15u] += dot(a3, b3);
+    }
+
+    workgroupBarrier();
+  }
+
+  let outBatch = batch * M * N;
+  let m0 = mBase + lid.y * 4u;
+  let n0 = nBase + lid.x;
+  for (var r: u32 = 0u; r < 4u; r++) {
+    let row = m0 + r;
+    if (row < M) {
+      let base = outBatch + row * N + n0;
+      if (n0 + 0u < N) { result[base + 0u] = ${outDtype === DType.Float16 ? "f16(acc[r * 4u + 0u])" : "acc[r * 4u + 0u]"}; }
+      if (n0 + 16u < N) { result[base + 16u] = ${outDtype === DType.Float16 ? "f16(acc[r * 4u + 1u])" : "acc[r * 4u + 1u]"}; }
+      if (n0 + 32u < N) { result[base + 32u] = ${outDtype === DType.Float16 ? "f16(acc[r * 4u + 2u])" : "acc[r * 4u + 2u]"}; }
+      if (n0 + 48u < N) { result[base + 48u] = ${outDtype === DType.Float16 ? "f16(acc[r * 4u + 3u])" : "acc[r * 4u + 3u]"}; }
+    }
+  }
+}
+`.trim();
+
+    return {
+      code,
+      numInputs: 2,
+      numOutputs: 1,
+      hasUniform: false,
+      passes: [{ grid: [gridX, gridY, gridZ] }],
+    };
+  }
+
   const TILE = 16;
   const gridX = Math.ceil(n / TILE);
   const gridY = Math.ceil(m / TILE);
