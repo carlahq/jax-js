@@ -292,6 +292,7 @@ export class WebGPUBackend implements Backend {
     start?: number,
     count?: number,
   ): Promise<Uint8Array<ArrayBuffer>> {
+    if (this.#batchEncoder) this.endBatch();
     const { buffer, size } = this.#getBuffer(slot);
     if (buffer === this.#reusableZsb) return new Uint8Array();
     if (start === undefined) start = 0;
@@ -320,6 +321,7 @@ export class WebGPUBackend implements Backend {
     start?: number,
     count?: number,
   ): Uint8Array<ArrayBuffer> {
+    if (this.#batchEncoder) this.endBatch();
     const { buffer, size } = this.#getBuffer(slot);
     if (buffer === this.#reusableZsb) return new Uint8Array();
     if (start === undefined) start = 0;
