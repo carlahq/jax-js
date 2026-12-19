@@ -12,5 +12,9 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "exclude": ["**/node_modules", "**/*.config.js", "**/dist", "website"]
+  // Carla fork: upstream sub-packages and benchmarks are restored for
+  // reference/rebasing but are not built or type-checked here — their
+  // dependencies (eslint, @bufbuild/protobuf, onnx-buf, vitest bench API)
+  // are not installed in this thin workspace fork.
+  "exclude": ["**/node_modules", "**/*.config.js", "**/dist", "website", "packages", "bench", "eslint.config.ts"]
 }
