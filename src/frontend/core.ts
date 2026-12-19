@@ -98,8 +98,9 @@ export enum Primitive {
   JacobiEigh = "jacobi_eigh", // Symmetric eigendecomposition via Jacobi rotations
   Fft = "fft", // Complex FFT along the final axis
 
-  // JIT compilation
+  // JIT compilation & control flow
   Jit = "jit",
+  Scan = "scan",
 }
 
 interface PrimitiveParamsImpl extends Record<Primitive, Record<string, any>> {
@@ -135,6 +136,13 @@ interface PrimitiveParamsImpl extends Record<Primitive, Record<string, any>> {
   [Primitive.JacobiEigh]: { maxSweeps: number; tolerance: number };
   [Primitive.Fft]: { factors: number[]; inverse: boolean };
   [Primitive.Jit]: { name: string; jaxpr: Jaxpr; numConsts: number };
+  [Primitive.Scan]: {
+    jaxpr: Jaxpr;
+    numConsts: number;
+    numCarry: number;
+    length: number;
+    reverse: boolean;
+  };
 }
 
 /** Type of parameters taken by each primitive. */

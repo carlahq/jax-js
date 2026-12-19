@@ -1,7 +1,9 @@
 import { expect, test, vi } from "vitest";
 
+import { DType } from "../alu";
 import { defaultDevice, getBackend, init } from "../backend";
-import { jit, numpy as np } from "../index";
+import { createMixedDotShader } from "../backend/webgpu/routines";
+import { jit, lax, numpy as np } from "../index";
 
 await init("cpu");
 
@@ -32,4 +34,130 @@ test("splits kernels that exceed maxArgs when an input is already black", () => 
   } finally {
     maxArgs.mockRestore();
   }
+});
+
+test("jit dynamicAxes buckets leading dimension to power of two and slices output", () => {
+  defaultDevice("cpu");
+  let traceCount = 0;
+  const fn = jit(
+    (x: np.Array, w: np.Array) => {
+      traceCount++;
+      return np.matmul(x, w);
+    },
+    { dynamicAxes: { 0: [0] } },
+  );
+
+  const w = np.array([
+    [1, 2],
+    [3, 4],
+  ]);
+
+  // 3 rows -> bucket 4, 4 rows -> bucket 4 (reuses same compiled Jaxpr!)
+  const x3 = np.array([
+    [1, 0],
+    [0, 1],
+    [1, 1],
+  ]);
+  const out3 = fn(x3, w.ref);
+  expect(out3.shape).toEqual([3, 2]);
+  expect(out3.js()).toEqual([
+    [1, 2],
+    [3, 4],
+    [4, 6],
+  ]);
+  expect(traceCount).toBe(1);
+
+  const x4 = np.array([
+    [1, 0],
+    [0, 1],
+    [1, 1],
+    [2, 0],
+  ]);
+  const out4 = fn(x4, w.ref);
+  expect(out4.shape).toEqual([4, 2]);
+  expect(out4.js()).toEqual([
+    [1, 2],
+    [3, 4],
+    [4, 6],
+    [2, 4],
+  ]);
+  expect(traceCount).toBe(1);
+
+  w.dispose();
+  fn.dispose();
+});
+
+test("lax.scan computes cumulative sum in eager and jit modes", () => {
+  defaultDevice("cpu");
+  const step = (carry: np.Array, x: np.Array): [np.Array, np.Array] => {
+    const next = carry.add(x);
+    return [next.ref, next];
+  };
+
+  const initCarry = np.array([0, 0]);
+  const xs = np.array([
+    [1, 2],
+    [3, 4],
+    [5, 6],
+  ]);
+
+  const [finalEager, ysEager] = lax.scan(step, initCarry.ref, xs.ref);
+  expect(finalEager.js()).toEqual([9, 12]);
+  expect(ysEager.js()).toEqual([
+    [1, 2],
+    [4, 6],
+    [9, 12],
+  ]);
+
+  const jittedScan = jit((c: np.Array, arr: np.Array) =>
+    lax.scan(step, c, arr),
+  );
+  const [finalJit, ysJit] = jittedScan(initCarry.ref, xs.ref);
+  expect(finalJit.js()).toEqual([9, 12]);
+  expect(ysJit.js()).toEqual([
+    [1, 2],
+    [4, 6],
+    [9, 12],
+  ]);
+
+  const [finalRev, ysRev] = lax.scan(step, initCarry, xs, { reverse: true });
+  expect(finalRev.js()).toEqual([9, 12]);
+  expect(ysRev.js()).toEqual([
+    [9, 12],
+    [8, 10],
+    [5, 6],
+  ]);
+  jittedScan.dispose();
+});
+
+test("createMixedDotShader generates f16 weight unpacking with f32 accumulation", () => {
+  const mockWithF16 = {
+    features: new Set(["shader-f16"]),
+  } as unknown as GPUDevice;
+  const shaderF16 = createMixedDotShader(mockWithF16, {
+    m: 32,
+    k: 64,
+    n: 16,
+    lhsDtype: DType.Float32,
+    rhsDtype: DType.Float16,
+    outDtype: DType.Float32,
+  });
+  expect(shaderF16.code).toContain("enable f16;");
+  expect(shaderF16.code).toContain("var<storage, read> b: array<f16>;");
+  expect(shaderF16.code).toContain("var acc: f32 = 0.0;");
+
+  const mockNoF16 = {
+    features: new Set<string>(),
+  } as unknown as GPUDevice;
+  const shaderPacked = createMixedDotShader(mockNoF16, {
+    m: 32,
+    k: 64,
+    n: 16,
+    lhsDtype: DType.Float32,
+    rhsDtype: DType.Float16,
+    outDtype: DType.Float32,
+  });
+  expect(shaderPacked.code).not.toContain("enable f16;");
+  expect(shaderPacked.code).toContain("var<storage, read> b: array<u32>;");
+  expect(shaderPacked.code).toContain("unpack2x16float");
 });

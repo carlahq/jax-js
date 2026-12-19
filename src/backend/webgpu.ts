@@ -9,6 +9,7 @@ import {
   dtypeToWgsl,
   reduceOpWgsl,
   ShaderInfo,
+  subgroupReduceOpWgsl,
   WgslBuilder,
   WgslExpCodegen,
 } from "./webgpu/codegen";
@@ -24,6 +25,83 @@ interface ShaderDispatch extends ShaderInfo {
 
 const MAX_REUSABLE_BUFFER_BYTES = 64 * 1024 * 1024;
 const MAX_REUSABLE_BUFFERS_PER_SIZE = 64;
+const MAX_POOL_TOTAL_BYTES = 256 * 1024 * 1024;
+
+/**
+ * Size- and usage-bucketed GPUBuffer pool with LRU eviction under a global
+ * byte budget. Eliminates createBuffer / destroy driver churn across jit
+ * dispatches and TensorScope teardowns.
+ */
+class GPUBufferPool {
+  #buckets = new Map<string, { size: number; buffers: GPUBuffer[] }>();
+  #totalBytes = 0;
+
+  constructor(readonly device: GPUDevice) {}
+
+  get totalBytes(): number {
+    return this.#totalBytes;
+  }
+
+  #key(size: number, usage: GPUBufferUsageFlags): string {
+    return `${size}:${usage}`;
+  }
+
+  acquire(size: number, usage: GPUBufferUsageFlags): GPUBuffer {
+    const key = this.#key(size, usage);
+    const bucket = this.#buckets.get(key);
+    if (bucket && bucket.buffers.length > 0) {
+      const buffer = bucket.buffers.pop()!;
+      this.#totalBytes -= bucket.size;
+      if (bucket.buffers.length === 0) {
+        this.#buckets.delete(key);
+      } else {
+        // Refresh LRU order.
+        this.#buckets.delete(key);
+        this.#buckets.set(key, bucket);
+      }
+      return buffer;
+    }
+    return this.device.createBuffer({ size, usage });
+  }
+
+  release(buffer: GPUBuffer, size: number, usage: GPUBufferUsageFlags): void {
+    if (size > MAX_REUSABLE_BUFFER_BYTES || size <= 0) {
+      buffer.destroy();
+      return;
+    }
+    const key = this.#key(size, usage);
+    const existing = this.#buckets.get(key);
+    if (existing && existing.buffers.length >= MAX_REUSABLE_BUFFERS_PER_SIZE) {
+      buffer.destroy();
+      return;
+    }
+    this.trim(MAX_POOL_TOTAL_BYTES - size);
+    if (existing) {
+      existing.buffers.push(buffer);
+      // Refresh LRU order.
+      this.#buckets.delete(key);
+      this.#buckets.set(key, existing);
+    } else {
+      this.#buckets.set(key, { size, buffers: [buffer] });
+    }
+    this.#totalBytes += size;
+  }
+
+  trim(targetBytes = 0): void {
+    const cap = Math.max(0, targetBytes);
+    for (const [key, bucket] of this.#buckets) {
+      while (this.#totalBytes > cap && bucket.buffers.length > 0) {
+        const buf = bucket.buffers.shift()!;
+        this.#totalBytes -= bucket.size;
+        buf.destroy();
+      }
+      if (bucket.buffers.length === 0) {
+        this.#buckets.delete(key);
+      }
+      if (this.#totalBytes <= cap) break;
+    }
+  }
+}
 
 /** Implementation of `Backend` that uses WebGPU in browsers. */
 export class WebGPUBackend implements Backend {
@@ -45,7 +123,7 @@ export class WebGPUBackend implements Backend {
 
   #cachedShaderMap = new Map<number, ShaderInfo>();
   #reusableZsb: GPUBuffer;
-  #bufferPool = new Map<number, GPUBuffer[]>();
+  #bufferPool: GPUBufferPool;
 
   constructor(readonly device: GPUDevice) {
     if (DEBUG >= 3 && device.adapterInfo) {
@@ -60,6 +138,7 @@ export class WebGPUBackend implements Backend {
     this.syncReader = new SyncReader(device);
     this.buffers = new Map();
     this.nextSlot = 1;
+    this.#bufferPool = new GPUBufferPool(device);
 
     // Special "zero-size buffer" that's reused across all allocations of size
     // zero, backing slots for those allocations.
@@ -143,8 +222,9 @@ export class WebGPUBackend implements Backend {
     if (count === undefined) count = size - start;
 
     // Need a GPUBuffer with MAP_READ usage when transfering data to host.
-    const paddedSize = Math.ceil(count / 4) * 4;
-    const staging = this.#createBuffer(paddedSize, { read: true });
+    const paddedSize = Math.ceil(count / 4) * 4 || 4;
+    const readUsage = GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST;
+    const staging = this.#bufferPool.acquire(paddedSize, readUsage);
     try {
       const commandEncoder = this.device.createCommandEncoder();
       commandEncoder.copyBufferToBuffer(buffer, start, staging, 0, paddedSize);
@@ -154,7 +234,8 @@ export class WebGPUBackend implements Backend {
       const arrayBuffer = staging.getMappedRange();
       return new Uint8Array(arrayBuffer.slice(), 0, count);
     } finally {
-      staging.destroy();
+      if (staging.mapState === "mapped") staging.unmap();
+      this.#bufferPool.release(staging, paddedSize, readUsage);
     }
   }
 
@@ -221,7 +302,48 @@ export class WebGPUBackend implements Backend {
   ): void {
     const inputBuffers = inputs.map((slot) => this.#getBuffer(slot).buffer);
     const outputBuffers = outputs.map((slot) => this.#getBuffer(slot).buffer);
-    pipelineSubmit(this.device, exe, inputBuffers, outputBuffers);
+    pipelineSubmit(
+      this.device,
+      exe,
+      inputBuffers,
+      outputBuffers,
+      this.#bufferPool,
+    );
+  }
+
+  /** Evict pooled GPUBuffers to reclaim GPU memory (e.g. on memory pressure). */
+  releasePooledBuffers(targetBytes = 0): void {
+    this.#bufferPool.trim(targetBytes);
+  }
+
+  copySlice(
+    src: Slot,
+    srcOffset: number,
+    dst: Slot,
+    dstOffset: number,
+    byteLength: number,
+  ): void {
+    if (byteLength === 0) return;
+    const srcBuf = this.#getBuffer(src).buffer;
+    const dstBuf = this.#getBuffer(dst).buffer;
+    if (
+      srcOffset % 4 !== 0 ||
+      dstOffset % 4 !== 0 ||
+      byteLength % 4 !== 0
+    ) {
+      throw new Error(
+        `WebGPU copySlice requires 4-byte aligned offsets and byteLength, got srcOffset=${srcOffset}, dstOffset=${dstOffset}, byteLength=${byteLength}`,
+      );
+    }
+    const commandEncoder = this.device.createCommandEncoder();
+    commandEncoder.copyBufferToBuffer(
+      srcBuf,
+      srcOffset,
+      dstBuf,
+      dstOffset,
+      byteLength,
+    );
+    this.device.queue.submit([commandEncoder.finish()]);
   }
 
   #getBuffer(slot: Slot): { buffer: GPUBuffer; size: number } {
@@ -232,27 +354,18 @@ export class WebGPUBackend implements Backend {
 
   #acquireBuffer(size: number): GPUBuffer {
     if (size > MAX_REUSABLE_BUFFER_BYTES) return this.#createBuffer(size);
-    const bucket = this.#bufferPool.get(size);
-    const buffer = bucket?.pop();
-    if (bucket && bucket.length === 0) this.#bufferPool.delete(size);
-    return buffer ?? this.#createBuffer(size);
+    return this.#bufferPool.acquire(
+      size,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    );
   }
 
   #releaseBuffer(buffer: GPUBuffer, size: number): void {
-    if (size > MAX_REUSABLE_BUFFER_BYTES) {
-      buffer.destroy();
-      return;
-    }
-    const bucket = this.#bufferPool.get(size);
-    if (!bucket) {
-      this.#bufferPool.set(size, [buffer]);
-      return;
-    }
-    if (bucket.length >= MAX_REUSABLE_BUFFERS_PER_SIZE) {
-      buffer.destroy();
-      return;
-    }
-    bucket.push(buffer);
+    this.#bufferPool.release(
+      buffer,
+      size,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    );
   }
 
   /**
@@ -303,8 +416,31 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
   const { nargs, reduction: re } = kernel;
   const args = Array.from({ length: nargs }, (_, i) => `in${i}`);
 
+  const hasNonInputF16 =
+    kernel.dtype === DType.Float16 ||
+    re?.dtype === DType.Float16 ||
+    [tune.exp, tune.epilogue].some(
+      (e) =>
+        e?.some(
+          (n) => n.dtype === DType.Float16 && n.op !== AluOp.GlobalIndex,
+        ) ?? false,
+    );
+  const usePackedF16 = !device.features.has("shader-f16") && !hasNonInputF16;
+  const packedF16Args = new Set<number>();
+
+  const groupCount = re ? (tune.size.groups ?? 1) : 1;
+  const groupedReduction = Boolean(re && groupCount > 1);
+  const useSubgroups =
+    groupedReduction &&
+    device.features.has("subgroups" as GPUFeatureName) &&
+    re!.dtype !== DType.Bool &&
+    (re!.op === AluOp.Add ||
+      re!.op === AluOp.Mul ||
+      re!.op === AluOp.Min ||
+      re!.op === AluOp.Max);
+
   const wb = new WgslBuilder();
-  wb.emitPreamble(device, [tune.exp, tune.epilogue]);
+  wb.emitPreamble(device, [tune.exp, tune.epilogue], usePackedF16, useSubgroups);
 
   const usedArgs: (DType | null)[] = Array.from({ length: nargs }, () => null);
   tune.exp.fold((exp) => {
@@ -318,7 +454,11 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
   // binding(n): output buffer
   for (let i = 0; i < nargs; i++) {
     // If not used, just assume float32, all that matters is size / alignment.
-    const ty = dtypeToWgsl(usedArgs[i] ?? DType.Float32, true);
+    let ty = dtypeToWgsl(usedArgs[i] ?? DType.Float32, true);
+    if (usePackedF16 && usedArgs[i] === DType.Float16) {
+      packedF16Args.add(i);
+      ty = "u32";
+    }
     wb.emit(
       `@group(0) @binding(${i}) var<storage, read> ${args[i]} : array<${ty}>;`,
     );
@@ -329,8 +469,6 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
     `@group(0) @binding(${nargs}) var<storage, read_write> result : array<${resultTy}>;`,
   );
 
-  const groupCount = re ? (tune.size.groups ?? 1) : 1;
-  const groupedReduction = re && groupCount > 1;
   if (groupedReduction && tune.threadCount % groupCount !== 0) {
     throw new Error("WebGPU grouped reduction has invalid thread count");
   }
@@ -349,7 +487,7 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
   const [gridX, gridY] = calculateGrid(gridSize);
 
   if (groupedReduction) {
-    const partialTy = dtypeToWgsl(re.dtype);
+    const partialTy = dtypeToWgsl(re!.dtype);
     for (let i = 0; i < (tune.size.upcast ?? 1); i++) {
       wb.emit(
         `var<workgroup> partial${i}: array<${partialTy}, ${groupCount}>;`,
@@ -364,6 +502,12 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
       wb.pushIndent,
       "@builtin(local_invocation_id) lid : vec3<u32>,",
       "@builtin(workgroup_id) wg_id : vec3<u32>,",
+      ...(useSubgroups
+        ? [
+            "@builtin(subgroup_invocation_id) sg_id : u32,",
+            "@builtin(subgroup_size) sg_size : u32,",
+          ]
+        : []),
       wb.popIndent,
       ") {",
       wb.pushIndent,
@@ -401,7 +545,11 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
 
   wb.emitPhonyAssignments(args);
 
-  const gen = new WgslExpCodegen(wb, args);
+  const gen = new WgslExpCodegen(
+    wb,
+    args,
+    packedF16Args.size > 0 ? packedF16Args : undefined,
+  );
   if (!re) {
     gen.countReferences(tune.exp);
     let rhs = strip1(gen.run(tune.exp));
@@ -476,22 +624,45 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
     wb.emit(wb.popIndent, "}");
 
     if (groupedReduction) {
-      for (let i = 0; i < upcast; i++)
-        wb.emit(`partial${i}[lid.x] = ${acc[i]};`);
-      wb.emit("workgroupBarrier();");
-      for (let stride = groupCount / 2; stride >= 1; stride /= 2) {
-        wb.emit(`if (lid.x < ${stride}u) {`, wb.pushIndent);
+      if (useSubgroups) {
         for (let i = 0; i < upcast; i++) {
           wb.emit(
-            `partial${i}[lid.x] = ${reduceOpWgsl(
-              re.op,
-              re.dtype,
-              `partial${i}[lid.x]`,
-              `partial${i}[lid.x + ${stride}u]`,
-            )};`,
+            `let sgVal${i} = ${subgroupReduceOpWgsl(re.op, acc[i])};`,
+            `if (sg_id == 0u) { partial${i}[lid.x / sg_size] = sgVal${i}; }`,
           );
         }
-        wb.emit(wb.popIndent, "}", "workgroupBarrier();");
+        wb.emit("workgroupBarrier();");
+        wb.emit(
+          `let numSubgroups: u32 = (u32(${groupCount}) + sg_size - 1u) / sg_size;`,
+          "if (lid.x < sg_size) {",
+          wb.pushIndent,
+        );
+        const identityStr = constToWgsl(re.dtype, re.identity);
+        for (let i = 0; i < upcast; i++) {
+          wb.emit(
+            `let laneVal${i} = select(${identityStr}, partial${i}[min(lid.x, ${groupCount - 1}u)], lid.x < numSubgroups);`,
+            `${acc[i]} = ${subgroupReduceOpWgsl(re.op, `laneVal${i}`)};`,
+          );
+        }
+        wb.emit(wb.popIndent, "}");
+      } else {
+        for (let i = 0; i < upcast; i++)
+          wb.emit(`partial${i}[lid.x] = ${acc[i]};`);
+        wb.emit("workgroupBarrier();");
+        for (let stride = groupCount / 2; stride >= 1; stride /= 2) {
+          wb.emit(`if (lid.x < ${stride}u) {`, wb.pushIndent);
+          for (let i = 0; i < upcast; i++) {
+            wb.emit(
+              `partial${i}[lid.x] = ${reduceOpWgsl(
+                re.op,
+                re.dtype,
+                `partial${i}[lid.x]`,
+                `partial${i}[lid.x + ${stride}u]`,
+              )};`,
+            );
+          }
+          wb.emit(wb.popIndent, "}", "workgroupBarrier();");
+        }
       }
     }
 
@@ -516,7 +687,9 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
     }
     if (groupedReduction) {
       wb.emit("if (lid.x == 0u) {", wb.pushIndent);
-      for (let i = 0; i < upcast; i++) wb.emit(`${acc[i]} = partial${i}[0u];`);
+      if (!useSubgroups) {
+        for (let i = 0; i < upcast; i++) wb.emit(`${acc[i]} = partial${i}[0u];`);
+      }
     }
     for (let i = 0; i < upcast; i++) {
       const index = strip1(gen.run(outputIdxExps[i]));
@@ -543,10 +716,13 @@ function pipelineSubmit(
   exe: Executable<ShaderDispatch[]>,
   inputs: GPUBuffer[],
   outputs: GPUBuffer[],
+  pool?: GPUBufferPool,
 ) {
   const { data: pipelines, source } = exe;
   const commandEncoder = device.createCommandEncoder();
+  const pooledUniforms: { buffer: GPUBuffer; size: number }[] = [];
   const ephemeralUniforms: GPUBuffer[] = [];
+  const uniformUsage = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
   try {
     for (const { pipeline, ...shader } of pipelines) {
       if (
@@ -588,9 +764,15 @@ function pipelineSubmit(
         // This shader requires uniforms, create a shared buffer with uniform
         // values for each pass of the shader (use dynamic offsets).
         const uniforms = filteredPasses.map(({ uniform }) => uniform!);
-        const [uniformBuffer, alignment] = combineUniforms(device, uniforms);
+        const [uniformBuffer, alignment, totalSize] = combineUniforms(
+          device,
+          uniforms,
+          pool,
+        );
         if (shader.destroyUniformAfterSubmit) {
           ephemeralUniforms.push(uniformBuffer);
+        } else if (pool) {
+          pooledUniforms.push({ buffer: uniformBuffer, size: totalSize });
         }
         uniformAlignment = alignment;
         uniformBindGroup = device.createBindGroup({
@@ -631,15 +813,21 @@ function pipelineSubmit(
 
     device.queue.submit([commandEncoder.finish()]);
   } finally {
-    // Submitted commands retain their resources; destroy prevents retention leaks.
+    // Submitted commands retain their resources; destroy/release prevents retention leaks.
     for (const buffer of ephemeralUniforms) buffer.destroy();
+    if (pool) {
+      for (const { buffer, size } of pooledUniforms) {
+        pool.release(buffer, size, uniformUsage);
+      }
+    }
   }
 }
 
 function combineUniforms(
   device: GPUDevice,
   uniforms: Uint8Array<ArrayBuffer>[],
-): [GPUBuffer, number] {
+  pool?: GPUBufferPool,
+): [GPUBuffer, number, number] {
   for (const buf of uniforms) {
     if (
       !buf ||
@@ -651,8 +839,19 @@ function combineUniforms(
   }
   const minAlign = device.limits.minUniformBufferOffsetAlignment;
   const alignment = Math.ceil(uniforms[0].byteLength / minAlign) * minAlign;
+  const totalSize = alignment * uniforms.length;
+  if (pool) {
+    const buffer = pool.acquire(
+      totalSize,
+      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    );
+    const data = new Uint8Array(totalSize);
+    for (let i = 0; i < uniforms.length; i++) data.set(uniforms[i], i * alignment);
+    device.queue.writeBuffer(buffer, 0, data);
+    return [buffer, alignment, totalSize];
+  }
   const buffer = device.createBuffer({
-    size: alignment * uniforms.length,
+    size: totalSize,
     usage: GPUBufferUsage.UNIFORM,
     mappedAtCreation: true,
   });
@@ -660,7 +859,7 @@ function combineUniforms(
   for (let i = 0; i < uniforms.length; i++)
     bufferMapped.set(uniforms[i], i * alignment);
   buffer.unmap();
-  return [buffer, alignment];
+  return [buffer, alignment, totalSize];
 }
 
 /**

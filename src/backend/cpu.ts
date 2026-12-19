@@ -133,6 +133,18 @@ export class CpuBackend implements Backend {
     }
   }
 
+  copySlice(
+    src: Slot,
+    srcOffset: number,
+    dst: Slot,
+    dstOffset: number,
+    byteLength: number,
+  ): void {
+    const srcBuf = this.#getBuffer(src);
+    const dstBuf = this.#getBuffer(dst);
+    dstBuf.set(srcBuf.subarray(srcOffset, srcOffset + byteLength), dstOffset);
+  }
+
   #getBuffer(slot: Slot): Uint8Array<ArrayBuffer> {
     const buffer = this.#buffers.get(slot);
     if (!buffer) throw new SlotError(slot);

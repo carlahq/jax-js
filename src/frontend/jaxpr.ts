@@ -8,6 +8,7 @@ import {
   unflatten as treeUnflatten,
 } from "../tree";
 import {
+  checkAxis,
   deepEqual,
   FpHash,
   FpHashable,
@@ -28,10 +29,12 @@ import {
   ndim,
   newDynamic,
   newMain,
+  pad,
   Primitive,
   PrimitiveParams,
   promoteAvals,
   ShapedArray,
+  shrink,
   Trace,
   Tracer,
   TracerValue,
@@ -1090,6 +1093,41 @@ export const abstractEvalRules: { [P in Primitive]: AbstractEvalRule<P> } = {
     }
     return outTypes;
   },
+  [Primitive.Scan](args, { jaxpr, numConsts, numCarry, length }) {
+    const { inTypes, outTypes } = typecheckJaxpr(jaxpr);
+    if (args.length !== inTypes.length) {
+      throw new TypeError(
+        `scan expected ${inTypes.length} arguments, got ${args.length}`,
+      );
+    }
+    const carryOut = outTypes.slice(0, numCarry);
+    const yOut = outTypes.slice(numCarry);
+    for (let i = 0; i < numConsts + numCarry; i++) {
+      if (!args[i].equals(inTypes[i])) {
+        throw new TypeError(
+          `scan argument ${i} has type ${args[i]}, expected ${inTypes[i]}`,
+        );
+      }
+    }
+    for (let i = numConsts + numCarry; i < args.length; i++) {
+      const expected = new ShapedArray(
+        [length, ...inTypes[i].shape],
+        inTypes[i].dtype,
+        inTypes[i].weakType,
+      );
+      if (!args[i].equals(expected)) {
+        throw new TypeError(
+          `scan xs argument ${i - numConsts - numCarry} has type ${args[i]}, expected ${expected}`,
+        );
+      }
+    }
+    return [
+      ...carryOut,
+      ...yOut.map(
+        (y) => new ShapedArray([length, ...y.shape], y.dtype, y.weakType),
+      ),
+    ];
+  },
 };
 
 function splitIdx(values: any[], argnums: Set<number>): [any[], any[]] {
@@ -1116,6 +1154,15 @@ function joinIdx(n: number, a: any[], b: any[], argnums: Set<number>): any[] {
 /** @inline */
 export type JitOpts = {
   staticArgnums?: number[];
+  /**
+   * Bucket specified dynamic dimensions to powers of two before tracing and
+   * dispatch, then slice matching output axes back to their original sizes.
+   *
+   * - `true`: bucket axis `0` of every dynamic array argument with `ndim >= 1`.
+   * - `Record<number, number[]>`: map from positional argument index to axis
+   *   indices to bucket.
+   */
+  dynamicAxes?: boolean | Record<number, number[]>;
 };
 
 export function makeJaxpr(
@@ -1169,7 +1216,63 @@ export function jit<F extends (...args: any[]) => any>(
   const result = ((...args) => {
     const [staticArgs, dynamicArgs] = splitIdx(args, staticArgnums);
 
-    const [argsFlat, inTree] = treeFlatten(dynamicArgs);
+    const [rawArgsFlat, inTree] = treeFlatten(dynamicArgs);
+    const axisBounds = new Map<
+      number,
+      { origSize: number; bucketSize: number } | null
+    >();
+
+    let argsFlat = rawArgsFlat;
+    if (opts?.dynamicAxes) {
+      const dynamicArgOrigIndices: number[] = [];
+      for (let i = 0; i < args.length; i++) {
+        if (!staticArgnums.has(i)) dynamicArgOrigIndices.push(i);
+      }
+      // Map each flattened leaf back to its original positional argument index.
+      const leafOrigArgIndex: number[] = [];
+      for (let di = 0; di < dynamicArgs.length; di++) {
+        const [leaves] = treeFlatten(dynamicArgs[di]);
+        for (let k = 0; k < leaves.length; k++) {
+          leafOrigArgIndex.push(dynamicArgOrigIndices[di]);
+        }
+      }
+
+      argsFlat = rawArgsFlat.map((x, leafIdx) => {
+        const origIdx = leafOrigArgIndex[leafIdx];
+        const axesSpec =
+          opts.dynamicAxes === true
+            ? [0]
+            : (opts.dynamicAxes as Record<number, number[]>)[origIdx];
+        if (!axesSpec || axesSpec.length === 0) return x;
+        const aval = getAval(x);
+        if (aval.shape.length === 0) return x;
+
+        const padSpec: Record<number, Pair> = {};
+        let needsPad = false;
+        for (const rawAx of axesSpec) {
+          const ax = checkAxis(rawAx, aval.shape.length);
+          const origSize = aval.shape[ax];
+          const bucketSize =
+            origSize <= 1 ? 1 : 1 << Math.ceil(Math.log2(origSize));
+          const prev = axisBounds.get(ax);
+          if (prev === undefined) {
+            axisBounds.set(ax, { origSize, bucketSize });
+          } else if (
+            prev !== null &&
+            (prev.origSize !== origSize || prev.bucketSize !== bucketSize)
+          ) {
+            axisBounds.set(ax, null);
+          }
+          if (origSize < bucketSize) {
+            padSpec[ax] = [0, bucketSize - origSize];
+            needsPad = true;
+          }
+        }
+        if (!needsPad) return x;
+        return pad(x, padSpec);
+      });
+    }
+
     const avalsInFlat = argsFlat.map((x) => ShapedArray.fromAval(getAval(x)));
     const avalsIn = treeUnflatten(inTree, avalsInFlat) as any[];
 
@@ -1178,7 +1281,7 @@ export function jit<F extends (...args: any[]) => any>(
       makeJaxpr(f, opts)(...jaxprArgs),
     );
 
-    const outs = bind(
+    let outs = bind(
       Primitive.Jit,
       [...jaxpr.consts.map((c) => c.ref), ...argsFlat],
       {
@@ -1187,6 +1290,28 @@ export function jit<F extends (...args: any[]) => any>(
         numConsts: jaxpr.consts.length,
       },
     );
+
+    if (axisBounds.size > 0) {
+      outs = outs.map((out) => {
+        const aval = getAval(out);
+        let needsSlice = false;
+        const slicePairs: Pair[] = aval.shape.map((dim, ax) => {
+          const bound = axisBounds.get(ax);
+          if (
+            bound &&
+            bound.origSize < bound.bucketSize &&
+            dim === bound.bucketSize
+          ) {
+            needsSlice = true;
+            return [0, bound.origSize];
+          }
+          return [0, dim];
+        });
+        if (!needsSlice) return out;
+        return shrink(out, slicePairs);
+      });
+    }
+
     return treeUnflatten(outTree, outs);
   }) as OwnedFunction<F>;
 

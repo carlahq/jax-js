@@ -1352,6 +1352,140 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
   ];
 }
 
+export interface MixedDotParams {
+  m: number;
+  k: number;
+  n: number;
+  batches?: number;
+  lhsDtype: DType;
+  rhsDtype: DType;
+  outDtype: DType;
+  rhsTransposed?: boolean;
+}
+
+/**
+ * Generate a tiled shared-memory MatMul shader supporting f16 weight tensors
+ * unpacked to f32 in shared memory/registers with f32 accumulation.
+ * Supports both native `shader-f16` and `unpack2x16float` fallback.
+ */
+export function createMixedDotShader(
+  device: GPUDevice,
+  params: MixedDotParams,
+): ShaderInfo {
+  const {
+    m,
+    k,
+    n,
+    batches = 1,
+    lhsDtype,
+    rhsDtype,
+    outDtype,
+    rhsTransposed = false,
+  } = params;
+  const hasF16 = device.features.has("shader-f16");
+  const needsEnableF16 =
+    hasF16 &&
+    (lhsDtype === DType.Float16 ||
+      rhsDtype === DType.Float16 ||
+      outDtype === DType.Float16);
+
+  if (!hasF16 && outDtype === DType.Float16) {
+    throw new Error("WebGPU device does not support shader-f16 feature");
+  }
+
+  const lhsPacked = !hasF16 && lhsDtype === DType.Float16;
+  const rhsPacked = !hasF16 && rhsDtype === DType.Float16;
+
+  const lhsStorageTy = lhsPacked ? "u32" : dtypeToWgsl(lhsDtype, true);
+  const rhsStorageTy = rhsPacked ? "u32" : dtypeToWgsl(rhsDtype, true);
+  const outStorageTy = dtypeToWgsl(outDtype, true);
+
+  const readLhs = (idxExpr: string) =>
+    lhsPacked
+      ? `unpack2x16float(a[u32(${idxExpr}) >> 1u])[u32(${idxExpr}) & 1u]`
+      : lhsDtype === DType.Float16
+        ? `f32(a[${idxExpr}])`
+        : `a[${idxExpr}]`;
+
+  const readRhs = (idxExpr: string) =>
+    rhsPacked
+      ? `unpack2x16float(b[u32(${idxExpr}) >> 1u])[u32(${idxExpr}) & 1u]`
+      : rhsDtype === DType.Float16
+        ? `f32(b[${idxExpr}])`
+        : `b[${idxExpr}]`;
+
+  const TILE = 16;
+  const gridX = Math.ceil(n / TILE);
+  const gridY = Math.ceil(m / TILE);
+  const gridZ = Math.max(1, batches);
+
+  const code = `
+${needsEnableF16 ? "enable f16;\n" : ""}${headerWgsl}
+
+@group(0) @binding(0) var<storage, read> a: array<${lhsStorageTy}>;
+@group(0) @binding(1) var<storage, read> b: array<${rhsStorageTy}>;
+@group(0) @binding(2) var<storage, read_write> result: array<${outStorageTy}>;
+
+const M: u32 = ${m}u;
+const K: u32 = ${k}u;
+const N: u32 = ${n}u;
+const TILE: u32 = ${TILE}u;
+
+var<workgroup> tileA: array<array<f32, ${TILE}>, ${TILE}>;
+var<workgroup> tileB: array<array<f32, ${TILE}>, ${TILE}>;
+
+@compute @workgroup_size(${TILE}, ${TILE}, 1)
+fn main(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let batch = wg.z;
+  let row = wg.y * TILE + lid.y;
+  let col = wg.x * TILE + lid.x;
+  let aBatch = batch * M * K;
+  let bBatch = batch * K * N;
+
+  var acc: f32 = 0.0;
+  let numTiles = (K + TILE - 1u) / TILE;
+  for (var t: u32 = 0u; t < numTiles; t++) {
+    let kA = t * TILE + lid.x;
+    if (row < M && kA < K) {
+      tileA[lid.y][lid.x] = ${readLhs("aBatch + row * K + kA")};
+    } else {
+      tileA[lid.y][lid.x] = 0.0;
+    }
+
+    let kB = t * TILE + lid.y;
+    if (kB < K && col < N) {
+      let bIdx = ${rhsTransposed ? "bBatch + col * K + kB" : "bBatch + kB * N + col"};
+      tileB[lid.y][lid.x] = ${readRhs("bIdx")};
+    } else {
+      tileB[lid.y][lid.x] = 0.0;
+    }
+
+    workgroupBarrier();
+    for (var kk: u32 = 0u; kk < TILE; kk++) {
+      acc += tileA[lid.y][kk] * tileB[kk][lid.x];
+    }
+    workgroupBarrier();
+  }
+
+  if (row < M && col < N) {
+    let outIdx = batch * M * N + row * N + col;
+    result[outIdx] = ${outDtype === DType.Float16 ? "f16(acc)" : "acc"};
+  }
+}
+`.trim();
+
+  return {
+    code,
+    numInputs: 2,
+    numOutputs: 1,
+    hasUniform: false,
+    passes: [{ grid: [gridX, gridY, gridZ] }],
+  };
+}
+
 export function createRoutineShader(
   device: GPUDevice,
   routine: Routine,

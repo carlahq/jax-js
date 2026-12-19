@@ -480,6 +480,9 @@ const vmapRules: Partial<{ [P in Primitive]: VmapRule<P> }> = {
     );
     return [outs, rep(outs.length, 0)];
   },
+  [Primitive.Scan]() {
+    throw new Error("vmap rule not implemented for scan");
+  },
 };
 
 const vmapJaxprCache = new Map<Jaxpr, Map<string, ClosedJaxpr>>();

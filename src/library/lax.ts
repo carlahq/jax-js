@@ -9,9 +9,14 @@ import { DType } from "../alu";
 import { Array, ArrayLike, fudgeArray, zerosLike } from "../frontend/array";
 import { checkConvShape } from "../frontend/convolution";
 import * as core from "../frontend/core";
-import { bind1, Primitive } from "../frontend/core";
+import { bind, bind1, getAval, Primitive, ShapedArray, Tracer } from "../frontend/core";
+import { makeJaxpr } from "../frontend/jaxpr";
 import { moveaxis, vmap } from "../frontend/vmap";
 import { Pair } from "../shape";
+import {
+  flatten as treeFlatten,
+  unflatten as treeUnflatten,
+} from "../tree";
 import { checkAxis, deepEqual, prod, range, rep, zipn } from "../utils";
 
 export * as linalg from "./lax-linalg";
@@ -564,4 +569,91 @@ export function topK(
     return core.flip(moveaxis(a, -1, axis), [axis]) as Array;
   };
   return [extract(y), extract(yi.neg().add(size - 1))];
+}
+
+/**
+ * Scan a function over leading array axes while carrying along state.
+ *
+ * Traces `f(carry, x_t)` once into a `Jaxpr` of O(1) size and executes the
+ * compiled step body in a loop over `length` steps.
+ */
+export function scan<Carry, X, Y>(
+  f: (carry: Carry, x: X) => [Carry, Y],
+  init: Carry,
+  xs: X,
+  opts?: { length?: number; reverse?: boolean },
+): [Carry, Y] {
+  const [initRaw, carryTree] = treeFlatten(init);
+  const [xsRaw, xsTree] = treeFlatten(xs);
+
+  const initFlat = initRaw.map((x) =>
+    x instanceof Tracer ? x : fudgeArray(x as ArrayLike),
+  );
+  const xsFlat = xsRaw.map((x) =>
+    x instanceof Tracer ? x : fudgeArray(x as ArrayLike),
+  );
+
+  let length = opts?.length;
+  if (length === undefined) {
+    if (xsFlat.length === 0) {
+      throw new Error("scan: must provide length when xs has no array leaves");
+    }
+    length = getAval(xsFlat[0]).shape[0];
+  }
+  if (!Number.isInteger(length) || length < 0) {
+    throw new Error(`scan: invalid length ${length}`);
+  }
+  for (let i = 0; i < xsFlat.length; i++) {
+    const s = getAval(xsFlat[i]).shape;
+    if (s.length === 0 || s[0] !== length) {
+      throw new Error(
+        `scan: xs leaf ${i} has shape ${JSON.stringify(s)}, expected leading dimension ${length}`,
+      );
+    }
+  }
+
+  const carryAvals = initFlat.map((x) => ShapedArray.fromAval(getAval(x)));
+  const xSliceAvals = xsFlat.map((x) => {
+    const av = getAval(x);
+    return new ShapedArray(av.shape.slice(1), av.dtype, av.weakType);
+  });
+
+  const { jaxpr: closedJaxpr, treedef: outTree } = makeJaxpr(f)(
+    treeUnflatten(carryTree, carryAvals) as Carry,
+    treeUnflatten(xsTree, xSliceAvals) as X,
+  );
+
+  const numCarry = initFlat.length;
+  if (closedJaxpr.jaxpr.outs.length < numCarry) {
+    closedJaxpr.dispose();
+    throw new Error("scan: body function returned fewer outputs than carry");
+  }
+  for (let i = 0; i < numCarry; i++) {
+    const outAv = closedJaxpr.jaxpr.outs[i].aval;
+    if (!outAv.equals(carryAvals[i])) {
+      closedJaxpr.dispose();
+      throw new TypeError(
+        `scan: carry output ${i} has type ${outAv}, expected ${carryAvals[i]}`,
+      );
+    }
+  }
+
+  let outs: Tracer[];
+  try {
+    outs = bind(
+      Primitive.Scan,
+      [...closedJaxpr.consts.map((c) => c.ref), ...initFlat, ...xsFlat],
+      {
+        jaxpr: closedJaxpr.jaxpr,
+        numConsts: closedJaxpr.consts.length,
+        numCarry,
+        length,
+        reverse: opts?.reverse ?? false,
+      },
+    );
+  } finally {
+    closedJaxpr.dispose();
+  }
+
+  return treeUnflatten(outTree, outs) as [Carry, Y];
 }

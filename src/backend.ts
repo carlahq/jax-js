@@ -208,6 +208,19 @@ export interface Backend {
    * on that slot to finish.
    */
   dispatch(exe: Executable, inputs: Slot[], outputs: Slot[]): void;
+
+  /**
+   * Optional byte-range copy between two backend buffers.
+   * Used by `lax.scan` to slice inputs and write stacked outputs without
+   * recompiling shaders per time step.
+   */
+  copySlice?(
+    src: Slot,
+    srcOffset: number,
+    dst: Slot,
+    dstOffset: number,
+    byteLength: number,
+  ): void;
 }
 
 export class Executable<T = any> {

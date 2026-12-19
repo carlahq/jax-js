@@ -52,7 +52,7 @@ import {
   where,
 } from "./core";
 import { abstractEvalRules } from "./jaxpr";
-import { jitCompile } from "./jit";
+import { executeScan, jitCompile } from "./jit";
 
 const JsArray = globalThis.Array;
 
@@ -1049,6 +1049,21 @@ export class Array extends Tracer {
         return [x.#reshape(st).#reduce(AluOp.Add)];
       },
       [Primitive.Dot]([x, y]) {
+        if (x.#dtype === DType.Float16 && y.#dtype === DType.Float16) {
+          const x32 = x.astype(DType.Float32);
+          const y32 = y.astype(DType.Float32);
+          const out32 = Array.#naryCustom(
+            "dot",
+            ([a, b]: AluExp[]) => AluExp.mul(a, b),
+            [x32, y32],
+            { reduceAxis: true },
+          );
+          x32.dispose();
+          y32.dispose();
+          const out16 = out32.astype(DType.Float16);
+          out32.dispose();
+          return [out16];
+        }
         return [
           Array.#naryCustom(
             "dot",
@@ -1198,14 +1213,22 @@ export class Array extends Tracer {
         args = args.map((ar) => ar._putSync(backend));
 
         const jp = jitCompile(backend, jaxpr);
-        const { outputs, pending } = jp.execute(
-          args.map((x) => x._realizeSource()),
-        );
+        const inputSlots = args.map((x) => x._realizeSource());
+        const prevPending = [...new Set(args.flatMap((x) => x.#pending))];
+        const hasScan = jp.steps.some((s) => s.type === "scan");
+        if (hasScan) {
+          for (const exe of prevPending) {
+            exe.prepareSync();
+            exe.submit();
+          }
+        }
+        const { outputs, pending } = jp.execute(inputSlots);
         for (const exe of pending) exe.updateRc(+outputs.length - 1);
 
-        const prevPending = [...new Set(args.flatMap((x) => x.#pending))];
-        for (const exe of prevPending) exe.updateRc(+outputs.length);
-        pending.splice(0, 0, ...prevPending); // Dispatch order of pending kernels is important.
+        if (!hasScan) {
+          for (const exe of prevPending) exe.updateRc(+outputs.length);
+          pending.splice(0, 0, ...prevPending); // Dispatch order of pending kernels is important.
+        }
         args.forEach((x) => x.dispose()); // Dispose of args after dispatch.
 
         return outputs.map((source, i) => {
@@ -1217,6 +1240,74 @@ export class Array extends Tracer {
             backend,
             committed,
             pending,
+          });
+        });
+      },
+      [Primitive.Scan](args, { jaxpr, numConsts, numCarry, length, reverse }) {
+        if (jaxpr.inBinders.length !== args.length) {
+          throw new Error(
+            `scan expects ${jaxpr.inBinders.length} args, got ${args.length}`,
+          );
+        }
+
+        const { backend, committed } = Array.#computeBackend("scan", args);
+        args = args.map((ar) => ar._putSync(backend));
+        const prevPending = [...new Set(args.flatMap((x) => x.#pending))];
+        for (const exe of prevPending) {
+          exe.prepareSync();
+          exe.submit();
+        }
+
+        const inputSlots = args.map((x) => x._realizeSource());
+        const carryAvals = jaxpr.outs.slice(0, numCarry).map((v) => v.aval);
+        const yAvals = jaxpr.outs.slice(numCarry).map((v) => v.aval);
+        const outAvals = [
+          ...carryAvals,
+          ...yAvals.map(
+            (y) => new ShapedArray([length, ...y.shape], y.dtype, y.weakType),
+          ),
+        ];
+        const outputSlots = outAvals.map((av) =>
+          backend.malloc(av.size * byteWidth(av.dtype)),
+        );
+
+        const bodyProg = jitCompile(backend, jaxpr);
+        const numXs = args.length - numConsts - numCarry;
+        const xSliceBytes = args
+          .slice(numConsts + numCarry)
+          .map((x) => {
+            const sliceElems = x.shape.slice(1).reduce((a, b) => a * b, 1);
+            return sliceElems * byteWidth(x.dtype);
+          });
+        const carryBytes = carryAvals.map(
+          (av) => av.size * byteWidth(av.dtype),
+        );
+        const ySliceBytes = yAvals.map((av) => av.size * byteWidth(av.dtype));
+
+        try {
+          executeScan(backend, bodyProg, inputSlots, outputSlots, {
+            numConsts,
+            numCarry,
+            numXs,
+            length,
+            reverse,
+            xSliceBytes,
+            ySliceBytes,
+            carryBytes,
+          });
+        } finally {
+          args.forEach((x) => x.dispose());
+        }
+
+        return outputSlots.map((source, i) => {
+          return new Array({
+            source,
+            st: ShapeTracker.fromShape(outAvals[i].shape),
+            dtype: outAvals[i].dtype,
+            weakType: outAvals[i].weakType,
+            backend,
+            committed,
+            pending: [],
           });
         });
       },

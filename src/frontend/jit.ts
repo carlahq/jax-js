@@ -44,6 +44,20 @@ export type JitStep =
       outputs: JitId[]; // mapped to backend Slot
     }
   | {
+      type: "scan";
+      program: JitProgram;
+      inputs: JitId[];
+      outputs: JitId[];
+      numConsts: number;
+      numCarry: number;
+      numXs: number;
+      length: number;
+      reverse: boolean;
+      xSliceBytes: number[];
+      ySliceBytes: number[];
+      carryBytes: number[];
+    }
+  | {
       type: "malloc";
       size: number;
       output: JitId;
@@ -85,6 +99,15 @@ export class JitProgram {
             step.source satisfies never; // static check
             return PPrint.pp(executeText);
           }
+        }
+        case "scan": {
+          const inputsNice = step.inputs
+            .map((id, i) => `${i}: %${id}`)
+            .join(", ");
+          const outputsNice = step.outputs.map((id) => `%${id}`).join(", ");
+          return PPrint.pp(
+            `scan (${inputsNice}) -> ${outputsNice} [len=${step.length}]`,
+          ).concat(step.program.pprint().indent(2));
         }
         case "malloc":
           return PPrint.pp(`%${step.output} = malloc <${step.size} bytes>`);
@@ -134,6 +157,23 @@ export class JitProgram {
           pending.push(
             new PendingExecute(this.backend, step.source, inputs, outputs),
           );
+          break;
+        }
+        case "scan": {
+          // Flush any pending dispatches before running the scan loop.
+          for (const exe of pending.splice(0, pending.length)) {
+            exe.prepareSync();
+            exe.submit();
+          }
+          const inSlots = step.inputs.map((id) => scope.get(id)!);
+          const outSlots = step.outputs.map((id) => scope.get(id)!);
+          if (
+            inSlots.some((s) => s === undefined) ||
+            outSlots.some((s) => s === undefined)
+          ) {
+            throw new Error(`internal: JitProgram scope undefined`);
+          }
+          executeScan(this.backend, step.program, inSlots, outSlots, step);
           break;
         }
         case "malloc": {
@@ -213,6 +253,15 @@ class JitProgramBuilder {
     });
   }
 
+  pushScan(
+    step: Omit<Extract<JitStep, { type: "scan" }>, "type">,
+  ): void {
+    this.steps.push({
+      type: "scan",
+      ...step,
+    });
+  }
+
   pushIncref(id: JitId): void {
     this.steps.push({
       type: "incref",
@@ -265,6 +314,113 @@ type JitValue =
   | { type: "imm"; arg: JitId } // Immediate
   | { type: "exp"; exp: AluExp; args: JitId[] } // Expression, lazily fused
   | { type: "red"; exp: AluExp; reduction: Reduction; args: JitId[] }; // Reduction + epilogue
+
+export function executeScan(
+  backend: Backend,
+  program: JitProgram,
+  inputSlots: Slot[],
+  outputSlots: Slot[],
+  params: {
+    numConsts: number;
+    numCarry: number;
+    numXs: number;
+    length: number;
+    reverse: boolean;
+    xSliceBytes: number[];
+    ySliceBytes: number[];
+    carryBytes: number[];
+  },
+): void {
+  const {
+    numConsts,
+    numCarry,
+    numXs,
+    length,
+    reverse,
+    xSliceBytes,
+    ySliceBytes,
+    carryBytes,
+  } = params;
+  if (!backend.copySlice) {
+    throw new Error(`Backend ${backend.type} does not support scan copySlice`);
+  }
+  const constSlots = inputSlots.slice(0, numConsts);
+  const initCarrySlots = inputSlots.slice(numConsts, numConsts + numCarry);
+  const xsSlots = inputSlots.slice(numConsts + numCarry);
+  const outCarrySlots = outputSlots.slice(0, numCarry);
+  const ysOutSlots = outputSlots.slice(numCarry);
+
+  if (length === 0) {
+    for (let i = 0; i < numCarry; i++) {
+      backend.copySlice(
+        initCarrySlots[i],
+        0,
+        outCarrySlots[i],
+        0,
+        carryBytes[i],
+      );
+    }
+    return;
+  }
+
+  const xSliceSlots = xSliceBytes.map((b) => backend.malloc(b));
+  let carrySlots = initCarrySlots.map((s) => {
+    backend.incRef(s);
+    return s;
+  });
+
+  try {
+    for (let step = 0; step < length; step++) {
+      const t = reverse ? length - 1 - step : step;
+      for (let i = 0; i < numXs; i++) {
+        if (xSliceBytes[i] > 0) {
+          backend.copySlice(
+            xsSlots[i],
+            t * xSliceBytes[i],
+            xSliceSlots[i],
+            0,
+            xSliceBytes[i],
+          );
+        }
+      }
+
+      const { outputs: stepOuts, pending } = program.execute([
+        ...constSlots,
+        ...carrySlots,
+        ...xSliceSlots,
+      ]);
+      for (const exe of pending) {
+        exe.prepareSync();
+        exe.submit();
+      }
+
+      for (const s of carrySlots) backend.decRef(s);
+      carrySlots = stepOuts.slice(0, numCarry);
+
+      for (let j = 0; j < ysOutSlots.length; j++) {
+        if (ySliceBytes[j] > 0) {
+          backend.copySlice(
+            stepOuts[numCarry + j],
+            0,
+            ysOutSlots[j],
+            t * ySliceBytes[j],
+            ySliceBytes[j],
+          );
+        }
+        backend.decRef(stepOuts[numCarry + j]);
+      }
+    }
+
+    for (let i = 0; i < numCarry; i++) {
+      if (carryBytes[i] > 0) {
+        backend.copySlice(carrySlots[i], 0, outCarrySlots[i], 0, carryBytes[i]);
+      }
+    }
+  } finally {
+    for (const s of carrySlots) backend.decRef(s);
+    for (const s of xSliceSlots) backend.decRef(s);
+  }
+}
 
 const jitCompileCache = new Map<string, JitProgram>();
 
@@ -340,6 +496,62 @@ export function jitCompile(backend: Backend, jaxpr: Jaxpr): JitProgram {
         }
       }
       builder.pushRoutine(routine, inputs, outputs);
+      continue;
+    }
+
+    if (eqn.primitive === Primitive.Scan) {
+      const params = eqn.params as PrimitiveParams<Primitive.Scan>;
+      const inputs: JitId[] = [];
+      for (const input of eqn.inputs) {
+        if (input instanceof Var) {
+          const jv = ctx.get(input)!;
+          if (jv.type !== "imm") {
+            throw new Error(`jit: scan input is not imm`);
+          }
+          inputs.push(jv.arg);
+        } else if (input instanceof Lit) {
+          inputs.push(builder.pushLit(input));
+        }
+      }
+      const outputs: JitId[] = [];
+      for (const outVar of eqn.outBinders) {
+        const outId = builder.pushBuffer(
+          outVar.aval.size * byteWidth(outVar.aval.dtype),
+        );
+        outputs.push(outId);
+        ctx.set(outVar, { type: "imm", arg: outId });
+      }
+      const bodyProg = jitCompile(backend, params.jaxpr);
+      const numXs = inputs.length - params.numConsts - params.numCarry;
+      const xSliceBytes = eqn.inputs
+        .slice(params.numConsts + params.numCarry)
+        .map((inp) => {
+          const av = inp.aval;
+          const sliceElems = av.shape.slice(1).reduce((a, b) => a * b, 1);
+          return sliceElems * byteWidth(av.dtype);
+        });
+      const carryBytes = eqn.outBinders
+        .slice(0, params.numCarry)
+        .map((v) => v.aval.size * byteWidth(v.aval.dtype));
+      const ySliceBytes = eqn.outBinders
+        .slice(params.numCarry)
+        .map((v) => {
+          const sliceElems = v.aval.shape.slice(1).reduce((a, b) => a * b, 1);
+          return sliceElems * byteWidth(v.aval.dtype);
+        });
+      builder.pushScan({
+        program: bodyProg,
+        inputs,
+        outputs,
+        numConsts: params.numConsts,
+        numCarry: params.numCarry,
+        numXs,
+        length: params.length,
+        reverse: params.reverse,
+        xSliceBytes,
+        ySliceBytes,
+        carryBytes,
+      });
       continue;
     }
 
@@ -655,9 +867,38 @@ const jitRules: { [P in Primitive]: JitRule<P> } = {
   },
   [Primitive.Dot]([a, b], [as, bs]) {
     // Dot is just Mul->Reduce in sequence.
+    // When both inputs are float16, promote Mul and Reduce(Add) to float32
+    // so mixed-precision and f16 matmuls accumulate in f32 without overflow.
+    const cs = promoteAvals(as, bs);
+    if (cs.dtype === DType.Float16) {
+      const a32 = a.dtype === DType.Float32 ? a : AluExp.cast(DType.Float32, a);
+      const b32 = b.dtype === DType.Float32 ? b : AluExp.cast(DType.Float32, b);
+      const k1 = jitRules[Primitive.Mul](
+        [a32, b32],
+        [
+          new ShapedArray(as.shape, DType.Float32, as.weakType),
+          new ShapedArray(bs.shape, DType.Float32, bs.weakType),
+        ],
+        {},
+      );
+      const [c] = k1.exp;
+      const cs32 = new ShapedArray(cs.shape, DType.Float32, cs.weakType);
+      const res = jitRules[Primitive.Reduce]([c], [cs32], {
+        op: AluOp.Add,
+        axis: [cs.ndim - 1],
+      });
+      return {
+        exp: res.exp,
+        reduction: new Reduction(
+          DType.Float32,
+          res.reduction!.op,
+          res.reduction!.size,
+          AluExp.cast(DType.Float16, res.reduction!.epilogue),
+        ),
+      };
+    }
     const k1 = jitRules[Primitive.Mul]([a, b], [as, bs], {});
     const [c] = k1.exp;
-    const cs = promoteAvals(as, bs);
     return jitRules[Primitive.Reduce]([c], [cs], {
       op: AluOp.Add,
       axis: [cs.ndim - 1],
@@ -803,6 +1044,7 @@ const jitRules: { [P in Primitive]: JitRule<P> } = {
       "internal: Jit should have been flattened before JIT compilation",
     );
   },
+  [Primitive.Scan]: routineNoJit(),
 };
 
 /** Determines how to split the Jaxpr into kernels via dataflow analysis. */
@@ -1006,9 +1248,12 @@ function splitGraphDataflow(backend: Backend, jaxpr: Jaxpr): Set<Var> {
     Primitive.Pad,
   ];
   for (const eqn of jaxpr.eqns) {
-    if (routinePrimitives.has(eqn.primitive)) {
-      // Routines need dispatched buffers as input, so materialize a view that
-      // feeds one, not just the producer behind it.
+    if (
+      routinePrimitives.has(eqn.primitive) ||
+      eqn.primitive === Primitive.Scan
+    ) {
+      // Routines and scans need dispatched buffers as input, so materialize a
+      // view that feeds one, not just the producer behind it.
       for (const input of eqn.inputs) {
         if (input instanceof Var) materializedProducers.add(input);
       }
@@ -1024,6 +1269,7 @@ function splitGraphDataflow(backend: Backend, jaxpr: Jaxpr): Set<Var> {
       reductionEndpointEqns.has(i) ||
       heterogeneousViewPrimitives.includes(eqn.primitive) ||
       routinePrimitives.has(eqn.primitive) ||
+      eqn.primitive === Primitive.Scan ||
       eqn.outBinders.some((v) => materializedProducers.has(v)) ||
       eqn.outBinders.some((v) => blackNodes.has(v))
     ) {

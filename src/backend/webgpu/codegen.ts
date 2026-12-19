@@ -40,7 +40,12 @@ export class WgslBuilder {
     }
   }
 
-  emitPreamble(device: GPUDevice, exps: (AluExp | null | undefined)[]): void {
+  emitPreamble(
+    device: GPUDevice,
+    exps: (AluExp | null | undefined)[],
+    allowPackedF16Read = false,
+    enableSubgroups = false,
+  ): void {
     let hasFloat16 = false;
     let distinctOps = new Map<AluOp, Set<DType>>();
     for (const exp of exps) {
@@ -49,10 +54,14 @@ export class WgslBuilder {
       distinctOps = mapSetUnion(distinctOps, exp.distinctOps());
     }
     if (hasFloat16) {
-      if (!device.features.has("shader-f16")) {
+      if (device.features.has("shader-f16")) {
+        this.emit("enable f16;");
+      } else if (!allowPackedF16Read) {
         throw new Error("WebGPU device does not support shader-f16 feature");
       }
-      this.emit("enable f16;");
+    }
+    if (enableSubgroups && device.features.has("subgroups" as GPUFeatureName)) {
+      this.emit("enable subgroups;");
     }
     this.emit(headerWgsl);
     if (distinctOps.has(AluOp.Threefry2x32)) {
@@ -146,6 +155,14 @@ export function reduceOpWgsl(
   throw new Error(`Unsupported reduction op: ${op}`);
 }
 
+export function subgroupReduceOpWgsl(op: AluOp, val: string): string {
+  if (op === AluOp.Add) return `subgroupAdd(${val})`;
+  if (op === AluOp.Mul) return `subgroupMul(${val})`;
+  if (op === AluOp.Min) return `subgroupMin(${val})`;
+  if (op === AluOp.Max) return `subgroupMax(${val})`;
+  throw new Error(`Unsupported subgroup reduction op: ${op}`);
+}
+
 /** Codegen for WebGPU expressions, linearizing AluOp into a kernel. */
 export class WgslExpCodegen {
   #gensymCount = 0;
@@ -156,6 +173,7 @@ export class WgslExpCodegen {
   constructor(
     readonly wb: WgslBuilder,
     readonly args: string[],
+    readonly packedF16Args?: Set<number>,
   ) {}
 
   #gensym() {
@@ -306,8 +324,15 @@ export class WgslExpCodegen {
     } else if (op === AluOp.Variable) {
       return arg as string;
     } else if (op === AluOp.GlobalIndex) {
-      source = `${this.args[arg[0]]}[${strip1(this.run(src[0]))}]`;
-      if (dtype === DType.Bool) source = `(${source} != 0)`; // bool is represented as i32
+      const idx = strip1(this.run(src[0]));
+      if (dtype === DType.Float16 && this.packedF16Args?.has(arg[0])) {
+        const uidx = this.#gensym();
+        this.wb.emit(`let ${uidx}: u32 = u32(${idx});`);
+        source = `unpack2x16float(${this.args[arg[0]]}[${uidx} >> 1u])[${uidx} & 1u]`;
+      } else {
+        source = `${this.args[arg[0]]}[${idx}]`;
+        if (dtype === DType.Bool) source = `(${source} != 0)`; // bool is represented as i32
+      }
     }
 
     if (!source) throw new UnsupportedOpError(op, dtype, "webgpu", arg);
