@@ -774,11 +774,10 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
           );
         }
         wb.emit("workgroupBarrier();");
-        wb.emit(
-          `let numSubgroups: u32 = (u32(${groupCount}) + sg_size - 1u) / sg_size;`,
-          "if (lid.x < sg_size) {",
-          wb.pushIndent,
-        );
+        wb.emit(`let numSubgroups: u32 = (u32(${groupCount}) + sg_size - 1u) / sg_size;`);
+        // Subgroup operations require uniform control flow. Evaluate the lane
+        // value and reduction for every lane; the existing lid.x == 0 output
+        // guard below selects the single result write.
         const identityStr = constToWgsl(re.dtype, re.identity);
         for (let i = 0; i < upcast; i++) {
           wb.emit(
@@ -786,7 +785,6 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
             `${acc[i]} = ${subgroupReduceOpWgsl(re.op, `laneVal${i}`)};`,
           );
         }
-        wb.emit(wb.popIndent, "}");
       } else {
         for (let i = 0; i < upcast; i++)
           wb.emit(`partial${i}[lid.x] = ${acc[i]};`);
