@@ -29,6 +29,71 @@ interface ShaderDispatch extends ShaderInfo {
 const MAX_REUSABLE_BUFFER_BYTES = 64 * 1024 * 1024;
 const MAX_REUSABLE_BUFFERS_PER_SIZE = 64;
 const MAX_POOL_TOTAL_BYTES = 256 * 1024 * 1024;
+const MAX_BIND_GROUP_CACHE = 4096;
+
+class BindGroupCache {
+  #bufferIds = new WeakMap<GPUBuffer, number>();
+  #pipelineIds = new WeakMap<GPUComputePipeline, number>();
+  #nextId = 1;
+  #cache = new Map<string, GPUBindGroup>();
+
+  #id(map: WeakMap<object, number>, obj: object): number {
+    let id = map.get(obj);
+    if (id === undefined) {
+      id = this.#nextId++;
+      map.set(obj, id);
+    }
+    return id;
+  }
+
+  getOrCreate(
+    device: GPUDevice,
+    pipeline: GPUComputePipeline,
+    inputs: GPUBuffer[],
+    outputs: GPUBuffer[],
+    skip: Set<number> | null,
+  ): GPUBindGroup {
+    const parts: number[] = [this.#id(this.#pipelineIds, pipeline)];
+    for (let i = 0; i < inputs.length; i++) {
+      if (skip?.has(i)) continue;
+      parts.push(this.#id(this.#bufferIds, inputs[i]));
+    }
+    for (const out of outputs) {
+      parts.push(this.#id(this.#bufferIds, out));
+    }
+    const key = parts.join(",");
+    const cached = this.#cache.get(key);
+    if (cached) {
+      this.#cache.delete(key);
+      this.#cache.set(key, cached);
+      return cached;
+    }
+
+    const entries: GPUBindGroupEntry[] = [];
+    let binding = 0;
+    for (let i = 0; i < inputs.length; i++) {
+      if (skip?.has(i)) continue;
+      entries.push({ binding: binding++, resource: { buffer: inputs[i] } });
+    }
+    for (const buffer of outputs) {
+      entries.push({ binding: binding++, resource: { buffer } });
+    }
+    const bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries,
+    });
+    if (this.#cache.size >= MAX_BIND_GROUP_CACHE) {
+      const oldest = this.#cache.keys().next().value;
+      if (oldest !== undefined) this.#cache.delete(oldest);
+    }
+    this.#cache.set(key, bindGroup);
+    return bindGroup;
+  }
+
+  clear(): void {
+    this.#cache.clear();
+  }
+}
 
 /**
  * Size- and usage-bucketed GPUBuffer pool with LRU eviction under a global
@@ -127,6 +192,7 @@ export class WebGPUBackend implements Backend {
   #cachedShaderMap = new Map<number, ShaderInfo>();
   #reusableZsb: GPUBuffer;
   #bufferPool: GPUBufferPool;
+  #bindGroupCache = new BindGroupCache();
   #batchEncoder: GPUCommandEncoder | null = null;
   #batchDeferredDestroys: GPUBuffer[] = [];
   #batchDeferredReleases: {
@@ -321,6 +387,7 @@ export class WebGPUBackend implements Backend {
       this.#batchEncoder,
       this.#batchEncoder ? this.#batchDeferredDestroys : undefined,
       this.#batchEncoder ? this.#batchDeferredReleases : undefined,
+      this.#bindGroupCache,
     );
   }
 
@@ -347,6 +414,7 @@ export class WebGPUBackend implements Backend {
   /** Evict pooled GPUBuffers to reclaim GPU memory (e.g. on memory pressure). */
   releasePooledBuffers(targetBytes = 0): void {
     this.#bufferPool.trim(targetBytes);
+    this.#bindGroupCache.clear();
   }
 
   copySlice(
@@ -514,15 +582,30 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
   if (groupedReduction && groupCount > device.limits.maxComputeWorkgroupSizeX) {
     throw new Error("WebGPU grouped reduction exceeds workgroup size limit");
   }
+  const vec4Elementwise =
+    !re &&
+    !groupedReduction &&
+    tune.threadCount >= 256 &&
+    tune.threadCount % 4 === 0 &&
+    !usePackedF16 &&
+    !tune.exp.some(
+      (e) =>
+        e.op === AluOp.GlobalIndex &&
+        !(e.src[0].op === AluOp.Special && e.src[0].arg[0] === "gidx"),
+    );
+  const dispatchThreads = vec4Elementwise
+    ? tune.threadCount / 4
+    : tune.threadCount;
+
   const workgroupSize = groupedReduction
     ? groupCount
-    : findPow2(tune.threadCount, 256);
+    : findPow2(dispatchThreads, 256);
 
   // Determine grid size, may need to be 3D due to limits on X.
   // maxComputeWorkgroupsPerDimension ~ 65535, so we use 16384 when exceeded.
   const gridSize = groupedReduction
     ? tune.threadCount / groupCount
-    : Math.ceil(tune.threadCount / workgroupSize);
+    : Math.ceil(dispatchThreads / workgroupSize);
   const [gridX, gridY] = calculateGrid(gridSize);
 
   if (groupedReduction) {
@@ -568,16 +651,17 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
       "fn main(@builtin(global_invocation_id) id : vec3<u32>) {",
       wb.pushIndent,
     );
+    const idxVar = vec4Elementwise ? "baseIdx" : "gidx";
     if (gridY === 1) {
       wb.emit(
-        `if (id.x >= ${tune.threadCount}) { return; }`,
-        "let gidx: i32 = i32(id.x);",
+        `if (id.x >= ${dispatchThreads}) { return; }`,
+        `let ${idxVar}: i32 = i32(id.x);`,
       );
     } else {
       const sizeX = gridX * workgroupSize;
       wb.emit(
-        `if (${sizeX} * id.y + id.x >= ${tune.threadCount}) { return; }`,
-        `let gidx: i32 = i32(${sizeX} * id.y + id.x);`,
+        `if (${sizeX} * id.y + id.x >= ${dispatchThreads}) { return; }`,
+        `let ${idxVar}: i32 = i32(${sizeX} * id.y + id.x);`,
       );
     }
   }
@@ -590,10 +674,21 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
     packedF16Args.size > 0 ? packedF16Args : undefined,
   );
   if (!re) {
-    gen.countReferences(tune.exp);
-    let rhs = strip1(gen.run(tune.exp));
-    if (resultTy !== dtypeToWgsl(tune.exp.dtype)) rhs = `${resultTy}(${rhs})`;
-    wb.emit(`result[gidx] = ${rhs};`);
+    if (vec4Elementwise) {
+      for (let k = 0; k < 4; k++) {
+        wb.emit("{", wb.pushIndent, `let gidx: i32 = baseIdx * 4 + ${k};`);
+        gen.reset();
+        gen.countReferences(tune.exp);
+        let rhs = strip1(gen.run(tune.exp));
+        if (resultTy !== dtypeToWgsl(tune.exp.dtype)) rhs = `${resultTy}(${rhs})`;
+        wb.emit(`result[gidx] = ${rhs};`, wb.popIndent, "}");
+      }
+    } else {
+      gen.countReferences(tune.exp);
+      let rhs = strip1(gen.run(tune.exp));
+      if (resultTy !== dtypeToWgsl(tune.exp.dtype)) rhs = `${resultTy}(${rhs})`;
+      wb.emit(`result[gidx] = ${rhs};`);
+    }
   } else {
     const unroll = tune.size.unroll ?? 1;
     const upcast = tune.size.upcast ?? 1;
@@ -763,6 +858,7 @@ function pipelineSubmit(
     size: number;
     usage: GPUBufferUsageFlags;
   }[],
+  bindGroupCache?: BindGroupCache,
 ) {
   const { data: pipelines, source } = exe;
   const commandEncoder = batchEncoder ?? device.createCommandEncoder();
@@ -789,20 +885,31 @@ function pipelineSubmit(
       if (filteredPasses.length === 0) continue; // No work to do.
 
       const skip = shader.skipInputBindings ? new Set(shader.skipInputBindings) : null;
-      const entries: GPUBindGroupEntry[] = [];
-      let binding = 0;
-      for (let i = 0; i < inputs.length; i++) {
-        if (skip?.has(i)) continue;
-        entries.push({ binding: binding++, resource: { buffer: inputs[i] } });
-      }
-      for (const buffer of outputs) {
-        entries.push({ binding: binding++, resource: { buffer } });
-      }
       const slot = maybeAcquireTracingSlot(device);
-      const bindGroup = device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(0),
-        entries,
-      });
+      let bindGroup: GPUBindGroup;
+      if (bindGroupCache) {
+        bindGroup = bindGroupCache.getOrCreate(
+          device,
+          pipeline,
+          inputs,
+          outputs,
+          skip,
+        );
+      } else {
+        const entries: GPUBindGroupEntry[] = [];
+        let binding = 0;
+        for (let i = 0; i < inputs.length; i++) {
+          if (skip?.has(i)) continue;
+          entries.push({ binding: binding++, resource: { buffer: inputs[i] } });
+        }
+        for (const buffer of outputs) {
+          entries.push({ binding: binding++, resource: { buffer } });
+        }
+        bindGroup = device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries,
+        });
+      }
 
       let uniformBindGroup: GPUBindGroup | null = null;
       let uniformAlignment = 0;
