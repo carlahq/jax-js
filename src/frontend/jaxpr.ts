@@ -1165,9 +1165,10 @@ export type JitOpts = {
   dynamicAxes?: boolean | Record<number, number[]>;
   /**
    * Output axes eligible for slicing back to original size when `dynamicAxes`
-   * is a map. Defaults to `dynamicAxes[0]` when `dynamicAxes` is an object.
+   * is a map. Can be an array of axis indices or a map `{ outAxis: inAxis }`
+   * when an op transposes the dynamic dimension (e.g. `{ 0: 1 }`).
    */
-  dynamicOutputAxes?: number[];
+  dynamicOutputAxes?: number[] | Record<number, number>;
 };
 
 export function makeJaxpr(
@@ -1297,21 +1298,28 @@ export function jit<F extends (...args: any[]) => any>(
     );
 
     if (axisBounds.size > 0) {
-      const allowedOutAxes = opts?.dynamicOutputAxes
-        ? new Set(opts.dynamicOutputAxes)
-        : opts?.dynamicAxes === true
+      const dynOut = opts?.dynamicOutputAxes;
+      const outMap =
+        dynOut && !globalThis.Array.isArray(dynOut) ? dynOut : null;
+      const allowedOutAxes = globalThis.Array.isArray(dynOut)
+        ? new Set(dynOut)
+        : outMap
           ? null
-          : new Set(
-              (opts?.dynamicAxes as Record<number, number[]> | undefined)?.[0] ??
-                [],
-            );
+          : opts?.dynamicAxes === true
+            ? null
+            : new Set(
+                (opts?.dynamicAxes as Record<number, number[]> | undefined)?.[0] ??
+                  [],
+              );
       outs = outs.map((out) => {
         const aval = getAval(out);
         let needsSlice = false;
         const slicePairs: Pair[] = aval.shape.map((dim, ax) => {
+          const inAx = outMap ? outMap[ax] : ax;
           const bound =
-            allowedOutAxes === null || allowedOutAxes.has(ax)
-              ? axisBounds.get(ax)
+            inAx !== undefined &&
+            (allowedOutAxes === null || allowedOutAxes.has(ax))
+              ? axisBounds.get(inAx)
               : undefined;
           if (
             bound &&
