@@ -127,6 +127,13 @@ export class WebGPUBackend implements Backend {
   #cachedShaderMap = new Map<number, ShaderInfo>();
   #reusableZsb: GPUBuffer;
   #bufferPool: GPUBufferPool;
+  #batchEncoder: GPUCommandEncoder | null = null;
+  #batchDeferredDestroys: GPUBuffer[] = [];
+  #batchDeferredReleases: {
+    buffer: GPUBuffer;
+    size: number;
+    usage: GPUBufferUsageFlags;
+  }[] = [];
 
   constructor(readonly device: GPUDevice) {
     if (DEBUG >= 3 && device.adapterInfo) {
@@ -311,7 +318,30 @@ export class WebGPUBackend implements Backend {
       inputBuffers,
       outputBuffers,
       this.#bufferPool,
+      this.#batchEncoder,
+      this.#batchEncoder ? this.#batchDeferredDestroys : undefined,
+      this.#batchEncoder ? this.#batchDeferredReleases : undefined,
     );
+  }
+
+  beginBatch(): void {
+    if (!this.#batchEncoder) {
+      this.#batchEncoder = this.device.createCommandEncoder();
+    }
+  }
+
+  endBatch(): void {
+    const encoder = this.#batchEncoder;
+    if (!encoder) return;
+    this.#batchEncoder = null;
+    try {
+      this.device.queue.submit([encoder.finish()]);
+    } finally {
+      for (const b of this.#batchDeferredDestroys.splice(0)) b.destroy();
+      for (const item of this.#batchDeferredReleases.splice(0)) {
+        this.#bufferPool.release(item.buffer, item.size, item.usage);
+      }
+    }
   }
 
   /** Evict pooled GPUBuffers to reclaim GPU memory (e.g. on memory pressure). */
@@ -338,7 +368,8 @@ export class WebGPUBackend implements Backend {
         `WebGPU copySlice requires 4-byte aligned offsets and byteLength, got srcOffset=${srcOffset}, dstOffset=${dstOffset}, byteLength=${byteLength}`,
       );
     }
-    const commandEncoder = this.device.createCommandEncoder();
+    const commandEncoder =
+      this.#batchEncoder ?? this.device.createCommandEncoder();
     commandEncoder.copyBufferToBuffer(
       srcBuf,
       srcOffset,
@@ -346,7 +377,9 @@ export class WebGPUBackend implements Backend {
       dstOffset,
       byteLength,
     );
-    this.device.queue.submit([commandEncoder.finish()]);
+    if (!this.#batchEncoder) {
+      this.device.queue.submit([commandEncoder.finish()]);
+    }
   }
 
   #getBuffer(slot: Slot): { buffer: GPUBuffer; size: number } {
@@ -723,9 +756,16 @@ function pipelineSubmit(
   inputs: GPUBuffer[],
   outputs: GPUBuffer[],
   pool?: GPUBufferPool,
+  batchEncoder?: GPUCommandEncoder | null,
+  deferredDestroys?: GPUBuffer[],
+  deferredReleases?: {
+    buffer: GPUBuffer;
+    size: number;
+    usage: GPUBufferUsageFlags;
+  }[],
 ) {
   const { data: pipelines, source } = exe;
-  const commandEncoder = device.createCommandEncoder();
+  const commandEncoder = batchEncoder ?? device.createCommandEncoder();
   const pooledUniforms: { buffer: GPUBuffer; size: number }[] = [];
   const ephemeralUniforms: GPUBuffer[] = [];
   const uniformUsage = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
@@ -817,13 +857,24 @@ function pipelineSubmit(
       }
     }
 
-    device.queue.submit([commandEncoder.finish()]);
+    if (!batchEncoder) {
+      device.queue.submit([commandEncoder.finish()]);
+    }
   } finally {
     // Submitted commands retain their resources; destroy/release prevents retention leaks.
-    for (const buffer of ephemeralUniforms) buffer.destroy();
-    if (pool) {
-      for (const { buffer, size } of pooledUniforms) {
-        pool.release(buffer, size, uniformUsage);
+    if (batchEncoder) {
+      if (deferredDestroys) deferredDestroys.push(...ephemeralUniforms);
+      if (deferredReleases) {
+        for (const { buffer, size } of pooledUniforms) {
+          deferredReleases.push({ buffer, size, usage: uniformUsage });
+        }
+      }
+    } else {
+      for (const buffer of ephemeralUniforms) buffer.destroy();
+      if (pool) {
+        for (const { buffer, size } of pooledUniforms) {
+          pool.release(buffer, size, uniformUsage);
+        }
       }
     }
   }

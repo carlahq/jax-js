@@ -369,6 +369,7 @@ export function executeScan(
     return s;
   });
 
+  backend.beginBatch?.();
   try {
     for (let step = 0; step < length; step++) {
       const t = reverse ? length - 1 - step : step;
@@ -417,6 +418,7 @@ export function executeScan(
       }
     }
   } finally {
+    backend.endBatch?.();
     for (const s of carrySlots) backend.decRef(s);
     for (const s of xSliceSlots) backend.decRef(s);
   }

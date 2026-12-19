@@ -221,6 +221,10 @@ export interface Backend {
     dstOffset: number,
     byteLength: number,
   ): void;
+
+  /** Optional command-encoder batching scope (used by `lax.scan`). */
+  beginBatch?(): void;
+  endBatch?(): void;
 }
 
 export class Executable<T = any> {
