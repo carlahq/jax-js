@@ -106,6 +106,18 @@ export class WasmBackend implements Backend {
     return this.#readData(slot, start, count);
   }
 
+  copySlice(
+    src: Slot,
+    srcOffset: number,
+    dst: Slot,
+    dstOffset: number,
+    byteLength: number,
+  ): void {
+    const srcBuf = this.#getBuffer(src);
+    const dstBuf = this.#getBuffer(dst);
+    dstBuf.set(srcBuf.subarray(srcOffset, srcOffset + byteLength), dstOffset);
+  }
+
   #readData(
     slot: Slot,
     start?: number,

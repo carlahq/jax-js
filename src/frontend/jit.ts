@@ -283,7 +283,7 @@ class JitProgramBuilder {
     this.steps.forEach((s, i) => {
       if (s.type === "malloc") {
         lastUsage.set(s.output, i);
-      } else if (s.type === "execute") {
+      } else if (s.type === "execute" || s.type === "scan") {
         for (const id of s.inputs) if (lastUsage.has(id)) lastUsage.set(id, i);
         for (const id of s.outputs) if (lastUsage.has(id)) lastUsage.set(id, i);
       }
