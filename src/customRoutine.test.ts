@@ -1,8 +1,8 @@
 import { beforeAll, expect, it } from "vitest";
 
 import {
-  DType,
   defaultDevice,
+  DType,
   grad,
   init,
   makeJaxpr,
@@ -92,9 +92,9 @@ it("disposes tracers on vmap/grad rejection and supports validateInputs + makeJa
     expect(() => checkedOp(bad)).toThrow("BAD_RANK");
     expect(bad.refCount).toBe(1);
 
-    expect(() => vmap((t: np.Array) => checkedOp(t)[0])(x.ref.reshape([1, 2, 4]))).toThrow(
-      "TEST_VMAP_UNSUPPORTED",
-    );
+    expect(() =>
+      vmap((t: np.Array) => checkedOp(t)[0])(x.ref.reshape([1, 2, 4])),
+    ).toThrow("TEST_VMAP_UNSUPPORTED");
     expect(x.refCount).toBe(1);
 
     expect(() => grad((t: np.Array) => checkedOp(t)[0].sum())(x.ref)).toThrow(

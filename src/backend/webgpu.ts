@@ -429,11 +429,7 @@ export class WebGPUBackend implements Backend {
     if (byteLength === 0) return;
     const srcBuf = this.#getBuffer(src).buffer;
     const dstBuf = this.#getBuffer(dst).buffer;
-    if (
-      srcOffset % 4 !== 0 ||
-      dstOffset % 4 !== 0 ||
-      byteLength % 4 !== 0
-    ) {
+    if (srcOffset % 4 !== 0 || dstOffset % 4 !== 0 || byteLength % 4 !== 0) {
       throw new Error(
         `WebGPU copySlice requires 4-byte aligned offsets and byteLength, got srcOffset=${srcOffset}, dstOffset=${dstOffset}, byteLength=${byteLength}`,
       );
@@ -462,7 +458,9 @@ export class WebGPUBackend implements Backend {
     if (size > MAX_REUSABLE_BUFFER_BYTES) return this.#createBuffer(size);
     return this.#bufferPool.acquire(
       size,
-      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_SRC |
+        GPUBufferUsage.COPY_DST,
     );
   }
 
@@ -470,7 +468,9 @@ export class WebGPUBackend implements Backend {
     this.#bufferPool.release(
       buffer,
       size,
-      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_SRC |
+        GPUBufferUsage.COPY_DST,
     );
   }
 
@@ -549,7 +549,12 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
       re!.op === AluOp.Max);
 
   const wb = new WgslBuilder();
-  wb.emitPreamble(device, [tune.exp, tune.epilogue], usePackedF16, useSubgroups);
+  wb.emitPreamble(
+    device,
+    [tune.exp, tune.epilogue],
+    usePackedF16,
+    useSubgroups,
+  );
 
   const usedArgs: (DType | null)[] = Array.from({ length: nargs }, () => null);
   tune.exp.fold((exp) => {
@@ -682,7 +687,8 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
         gen.reset();
         gen.countReferences(tune.exp);
         let rhs = strip1(gen.run(tune.exp));
-        if (resultTy !== dtypeToWgsl(tune.exp.dtype)) rhs = `${resultTy}(${rhs})`;
+        if (resultTy !== dtypeToWgsl(tune.exp.dtype))
+          rhs = `${resultTy}(${rhs})`;
         wb.emit(`result[gidx] = ${rhs};`, wb.popIndent, "}");
       }
     } else {
@@ -824,7 +830,8 @@ function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
     if (groupedReduction) {
       wb.emit("if (lid.x == 0u) {", wb.pushIndent);
       if (!useSubgroups) {
-        for (let i = 0; i < upcast; i++) wb.emit(`${acc[i]} = partial${i}[0u];`);
+        for (let i = 0; i < upcast; i++)
+          wb.emit(`${acc[i]} = partial${i}[0u];`);
       }
     }
     for (let i = 0; i < upcast; i++) {
@@ -886,7 +893,9 @@ function pipelineSubmit(
       const filteredPasses = shader.passes.filter(({ grid }) => prod(grid) > 0);
       if (filteredPasses.length === 0) continue; // No work to do.
 
-      const skip = shader.skipInputBindings ? new Set(shader.skipInputBindings) : null;
+      const skip = shader.skipInputBindings
+        ? new Set(shader.skipInputBindings)
+        : null;
       const slot = maybeAcquireTracingSlot(device);
       let bindGroup: GPUBindGroup;
       if (bindGroupCache) {
@@ -933,7 +942,10 @@ function pipelineSubmit(
         uniformBindGroup = device.createBindGroup({
           layout: pipeline.getBindGroupLayout(1),
           entries: [
-            { binding: 0, resource: { buffer: uniformBuffer, size: alignment } },
+            {
+              binding: 0,
+              resource: { buffer: uniformBuffer, size: alignment },
+            },
           ],
         });
       }
@@ -947,12 +959,16 @@ function pipelineSubmit(
           if (isFirst || isLast) {
             timestampWrites = {
               querySet: slot.batch.querySet,
-              ...(isFirst ? { beginningOfPassWriteIndex: slot.beginIndex } : {}),
+              ...(isFirst
+                ? { beginningOfPassWriteIndex: slot.beginIndex }
+                : {}),
               ...(isLast ? { endOfPassWriteIndex: slot.endIndex } : {}),
             };
           }
         }
-        const passEncoder = commandEncoder.beginComputePass({ timestampWrites });
+        const passEncoder = commandEncoder.beginComputePass({
+          timestampWrites,
+        });
         passEncoder.setPipeline(pipeline);
         passEncoder.setBindGroup(0, bindGroup);
         if (uniformBindGroup)
@@ -1012,7 +1028,8 @@ function combineUniforms(
       GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     );
     const data = new Uint8Array(totalSize);
-    for (let i = 0; i < uniforms.length; i++) data.set(uniforms[i], i * alignment);
+    for (let i = 0; i < uniforms.length; i++)
+      data.set(uniforms[i], i * alignment);
     device.queue.writeBuffer(buffer, 0, data);
     return [buffer, alignment, totalSize];
   }
@@ -1046,7 +1063,8 @@ class ShaderPipelineCache {
   }
 
   #getLayout(shader: ShaderInfo): GPUPipelineLayout {
-    const boundInputs = shader.numInputs - (shader.skipInputBindings?.length ?? 0);
+    const boundInputs =
+      shader.numInputs - (shader.skipInputBindings?.length ?? 0);
     if (
       boundInputs + shader.numOutputs >
       this.device.limits.maxStorageBuffersPerShaderStage

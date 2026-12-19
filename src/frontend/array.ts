@@ -1273,12 +1273,10 @@ export class Array extends Tracer {
 
         const bodyProg = jitCompile(backend, jaxpr);
         const numXs = args.length - numConsts - numCarry;
-        const xSliceBytes = args
-          .slice(numConsts + numCarry)
-          .map((x) => {
-            const sliceElems = x.shape.slice(1).reduce((a, b) => a * b, 1);
-            return sliceElems * byteWidth(x.dtype);
-          });
+        const xSliceBytes = args.slice(numConsts + numCarry).map((x) => {
+          const sliceElems = x.shape.slice(1).reduce((a, b) => a * b, 1);
+          return sliceElems * byteWidth(x.dtype);
+        });
         const carryBytes = carryAvals.map(
           (av) => av.size * byteWidth(av.dtype),
         );

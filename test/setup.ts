@@ -1,5 +1,6 @@
-import { type Device, numpy as np } from "../src/index";
 import { expect } from "vitest";
+
+import { type Device, numpy as np } from "../src/index";
 
 expect.extend({
   toBeAllclose(

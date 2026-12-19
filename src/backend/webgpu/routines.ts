@@ -1684,7 +1684,10 @@ export function tryCreateTiledDotShader(
     if (!biasExp) return null;
     const [bGid, bSt] = biasExp.arg as [
       number,
-      { shape: number[]; views: { strides: number[]; offset: number; mask?: unknown }[] },
+      {
+        shape: number[];
+        views: { strides: number[]; offset: number; mask?: unknown }[];
+      },
     ];
     if (bGid !== 2 || bSt.views.length !== 1) return null;
     const bv = bSt.views[0];
@@ -1701,8 +1704,20 @@ export function tryCreateTiledDotShader(
   const e1 = unwrap(kernel.exp.src[1]);
   if (e0.op !== AluOp.GlobalView || e1.op !== AluOp.GlobalView) return null;
 
-  const [gid0, st0] = e0.arg as [number, { shape: number[]; views: { strides: number[]; offset: number; mask?: unknown }[] }];
-  const [gid1, st1] = e1.arg as [number, { shape: number[]; views: { strides: number[]; offset: number; mask?: unknown }[] }];
+  const [gid0, st0] = e0.arg as [
+    number,
+    {
+      shape: number[];
+      views: { strides: number[]; offset: number; mask?: unknown }[];
+    },
+  ];
+  const [gid1, st1] = e1.arg as [
+    number,
+    {
+      shape: number[];
+      views: { strides: number[]; offset: number; mask?: unknown }[];
+    },
+  ];
   if (gid0 === gid1) return null;
   if (st0.views.length !== 1 || st1.views.length !== 1) return null;
   const v0 = st0.views[0];

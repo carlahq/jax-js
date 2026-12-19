@@ -57,7 +57,10 @@ export function registerCustomRoutine<
   Params = Record<string, never>,
   Id extends string | undefined = string | undefined,
 >(
-  spec: CustomRoutineSpec<Params> & { outputs: "single"; implementationId?: Id },
+  spec: CustomRoutineSpec<Params> & {
+    outputs: "single";
+    implementationId?: Id;
+  },
 ): CustomRoutineCallable<Array, Id>;
 export function registerCustomRoutine<
   Params = Record<string, never>,
@@ -79,11 +82,13 @@ export function registerCustomRoutine<
       (avals: AbstractValue[], params: Params) => ShapedArray[]
     >
   )[spec.primitive] = (avals, params) =>
-    spec.abstractEval(avals, params).map((out) =>
-      out instanceof ShapedArray
-        ? out
-        : new ShapedArray(out.shape, out.dtype, out.weakType ?? false),
-    );
+    spec
+      .abstractEval(avals, params)
+      .map((out) =>
+        out instanceof ShapedArray
+          ? out
+          : new ShapedArray(out.shape, out.dtype, out.weakType ?? false),
+      );
 
   registerWebGPURoutine(spec.routine, spec.webgpuShader);
   if (spec.inPlaceOutputs) {
@@ -95,7 +100,9 @@ export function registerCustomRoutine<
     spec.vmapRule ??
       ((_axisSize, values) => {
         for (const v of values) v.dispose();
-        throw new Error(spec.vmapError ?? `${spec.primitive}: vmap unsupported`);
+        throw new Error(
+          spec.vmapError ?? `${spec.primitive}: vmap unsupported`,
+        );
       }),
   );
 
@@ -105,7 +112,9 @@ export function registerCustomRoutine<
       ((primals, tangents) => {
         for (const p of primals) p.dispose();
         for (const t of tangents) t.dispose();
-        throw new Error(spec.jvpError ?? `${spec.primitive}: JVP/grad unsupported`);
+        throw new Error(
+          spec.jvpError ?? `${spec.primitive}: JVP/grad unsupported`,
+        );
       }),
   );
 

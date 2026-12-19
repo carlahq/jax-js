@@ -9,14 +9,18 @@ import { DType } from "../alu";
 import { Array, ArrayLike, fudgeArray, zerosLike } from "../frontend/array";
 import { checkConvShape } from "../frontend/convolution";
 import * as core from "../frontend/core";
-import { bind, bind1, getAval, Primitive, ShapedArray, Tracer } from "../frontend/core";
+import {
+  bind,
+  bind1,
+  getAval,
+  Primitive,
+  ShapedArray,
+  Tracer,
+} from "../frontend/core";
 import { makeJaxpr } from "../frontend/jaxpr";
 import { moveaxis, vmap } from "../frontend/vmap";
 import { Pair } from "../shape";
-import {
-  flatten as treeFlatten,
-  unflatten as treeUnflatten,
-} from "../tree";
+import { flatten as treeFlatten, unflatten as treeUnflatten } from "../tree";
 import { checkAxis, deepEqual, prod, range, rep, zipn } from "../utils";
 
 export * as linalg from "./lax-linalg";

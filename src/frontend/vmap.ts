@@ -30,6 +30,7 @@ import {
   transpose,
   TreeMismatchError,
 } from "./core";
+import { getCustomVmapRule } from "../routineRegistry";
 import {
   JsTree,
   flatten as treeFlatten,
@@ -38,7 +39,6 @@ import {
 } from "../tree";
 import { ClosedJaxpr, Jaxpr, jaxprAsFun, makeJaxpr } from "./jaxpr";
 import { jvp } from "./jvp";
-import { getCustomVmapRule } from "../routineRegistry";
 
 function mappedAval(batchDim: number, aval: AbstractValue) {
   const shape = [...aval.shape];

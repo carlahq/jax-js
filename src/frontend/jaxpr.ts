@@ -1308,8 +1308,9 @@ export function jit<F extends (...args: any[]) => any>(
           : opts?.dynamicAxes === true
             ? null
             : new Set(
-                (opts?.dynamicAxes as Record<number, number[]> | undefined)?.[0] ??
-                  [],
+                (
+                  opts?.dynamicAxes as Record<number, number[]> | undefined
+                )?.[0] ?? [],
               );
       outs = outs.map((out) => {
         const aval = getAval(out);

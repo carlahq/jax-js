@@ -24,7 +24,10 @@ export type CustomJvpRule = (
   params: any,
 ) => [Tracer[], Tracer[]];
 
-const webgpuRoutineFactories = new Map<string, CustomWebGPURoutineShaderFactory>();
+const webgpuRoutineFactories = new Map<
+  string,
+  CustomWebGPURoutineShaderFactory
+>();
 const customVmapRules = new Map<string, CustomVmapRule>();
 const customJvpRules = new Map<string, CustomJvpRule>();
 const routineInPlaceOutputs = new Map<string, Record<number, number>>();
@@ -62,9 +65,7 @@ export function registerCustomJvpRule(
   customJvpRules.set(primitive, rule);
 }
 
-export function getCustomJvpRule(
-  primitive: string,
-): CustomJvpRule | undefined {
+export function getCustomJvpRule(primitive: string): CustomJvpRule | undefined {
   return customJvpRules.get(primitive);
 }
 

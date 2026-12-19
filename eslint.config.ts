@@ -5,7 +5,17 @@ import globals from "globals";
 import ts from "typescript-eslint";
 
 export default defineConfig([
-  globalIgnores(["**/dist/", "docs/", "website/", "coverage/"]),
+  // Carla fork: packages/ and bench/ are excluded from tsconfig.json (their
+  // deps are not installed in the workspace fork), so the typed-lint project
+  // service cannot parse them; ignore them like website/ above.
+  globalIgnores([
+    "**/dist/",
+    "docs/",
+    "website/",
+    "coverage/",
+    "packages/",
+    "bench/",
+  ]),
   js.configs.recommended,
   ts.configs.recommendedTypeChecked,
   {

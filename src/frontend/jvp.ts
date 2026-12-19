@@ -104,7 +104,8 @@ class JVPTrace extends Trace {
       tracers.map((x) => [x.primal, x.tangent]),
     );
     const jvpRule: JvpRule<P> | undefined =
-      jvpRules[primitive] ?? (getCustomJvpRule(primitive) as JvpRule<P> | undefined);
+      jvpRules[primitive] ??
+      (getCustomJvpRule(primitive) as JvpRule<P> | undefined);
     if (jvpRule === undefined) {
       throw new Error(`No JVP rule for: ${primitive}`);
     }

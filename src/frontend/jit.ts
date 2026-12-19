@@ -263,9 +263,7 @@ class JitProgramBuilder {
     });
   }
 
-  pushScan(
-    step: Omit<Extract<JitStep, { type: "scan" }>, "type">,
-  ): void {
+  pushScan(step: Omit<Extract<JitStep, { type: "scan" }>, "type">): void {
     this.steps.push({
       type: "scan",
       ...step,
@@ -554,12 +552,10 @@ export function jitCompile(backend: Backend, jaxpr: Jaxpr): JitProgram {
       const carryBytes = eqn.outBinders
         .slice(0, params.numCarry)
         .map((v) => v.aval.size * byteWidth(v.aval.dtype));
-      const ySliceBytes = eqn.outBinders
-        .slice(params.numCarry)
-        .map((v) => {
-          const sliceElems = v.aval.shape.slice(1).reduce((a, b) => a * b, 1);
-          return sliceElems * byteWidth(v.aval.dtype);
-        });
+      const ySliceBytes = eqn.outBinders.slice(params.numCarry).map((v) => {
+        const sliceElems = v.aval.shape.slice(1).reduce((a, b) => a * b, 1);
+        return sliceElems * byteWidth(v.aval.dtype);
+      });
       const xSliceIds = xSliceBytes.map((b) => builder.pushBuffer(b));
       builder.pushScan({
         program: bodyProg,
