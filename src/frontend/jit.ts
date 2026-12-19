@@ -56,6 +56,7 @@ export type JitStep =
       xSliceBytes: number[];
       ySliceBytes: number[];
       carryBytes: number[];
+      xSliceIds?: JitId[];
     }
   | {
       type: "malloc";
@@ -167,13 +168,22 @@ export class JitProgram {
           }
           const inSlots = step.inputs.map((id) => scope.get(id)!);
           const outSlots = step.outputs.map((id) => scope.get(id)!);
+          const xSliceSlots = step.xSliceIds?.map((id) => scope.get(id)!);
           if (
             inSlots.some((s) => s === undefined) ||
-            outSlots.some((s) => s === undefined)
+            outSlots.some((s) => s === undefined) ||
+            xSliceSlots?.some((s) => s === undefined)
           ) {
             throw new Error(`internal: JitProgram scope undefined`);
           }
-          executeScan(this.backend, step.program, inSlots, outSlots, step);
+          executeScan(
+            this.backend,
+            step.program,
+            inSlots,
+            outSlots,
+            step,
+            xSliceSlots,
+          );
           break;
         }
         case "malloc": {
@@ -286,6 +296,10 @@ class JitProgramBuilder {
       } else if (s.type === "execute" || s.type === "scan") {
         for (const id of s.inputs) if (lastUsage.has(id)) lastUsage.set(id, i);
         for (const id of s.outputs) if (lastUsage.has(id)) lastUsage.set(id, i);
+        if (s.type === "scan" && s.xSliceIds) {
+          for (const id of s.xSliceIds)
+            if (lastUsage.has(id)) lastUsage.set(id, i);
+        }
       }
     });
     const freesAfter = new Map<number, JitStep[]>();
@@ -330,6 +344,7 @@ export function executeScan(
     ySliceBytes: number[];
     carryBytes: number[];
   },
+  hoistedXSliceSlots?: Slot[],
 ): void {
   const {
     numConsts,
@@ -363,7 +378,9 @@ export function executeScan(
     return;
   }
 
-  const xSliceSlots = xSliceBytes.map((b) => backend.malloc(b));
+  const ownsXSliceSlots = !hoistedXSliceSlots;
+  const xSliceSlots =
+    hoistedXSliceSlots ?? xSliceBytes.map((b) => backend.malloc(b));
   let carrySlots = initCarrySlots.map((s) => {
     backend.incRef(s);
     return s;
@@ -420,7 +437,9 @@ export function executeScan(
   } finally {
     backend.endBatch?.();
     for (const s of carrySlots) backend.decRef(s);
-    for (const s of xSliceSlots) backend.decRef(s);
+    if (ownsXSliceSlots) {
+      for (const s of xSliceSlots) backend.decRef(s);
+    }
   }
 }
 
@@ -541,6 +560,7 @@ export function jitCompile(backend: Backend, jaxpr: Jaxpr): JitProgram {
           const sliceElems = v.aval.shape.slice(1).reduce((a, b) => a * b, 1);
           return sliceElems * byteWidth(v.aval.dtype);
         });
+      const xSliceIds = xSliceBytes.map((b) => builder.pushBuffer(b));
       builder.pushScan({
         program: bodyProg,
         inputs,
@@ -553,6 +573,7 @@ export function jitCompile(backend: Backend, jaxpr: Jaxpr): JitProgram {
         xSliceBytes,
         ySliceBytes,
         carryBytes,
+        xSliceIds,
       });
       continue;
     }
