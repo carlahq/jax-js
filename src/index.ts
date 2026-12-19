@@ -48,6 +48,7 @@ export {
   type CustomRoutineSpec,
   type CustomWebGPURoutineShaderFactory,
   defaultDevice,
+  getBackend,
   type Device,
   devices,
   DType,
