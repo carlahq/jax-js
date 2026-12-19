@@ -1050,6 +1050,9 @@ export class Array extends Tracer {
       },
       [Primitive.Dot]([x, y]) {
         if (x.#dtype === DType.Float16 && y.#dtype === DType.Float16) {
+          // Accumulate f16 dot products in f32 to avoid overflow. astype()
+          // and #naryCustom() consume their inputs via refcount move
+          // semantics, so the intermediates must not be disposed again.
           const x32 = x.astype(DType.Float32);
           const y32 = y.astype(DType.Float32);
           const out32 = Array.#naryCustom(
@@ -1058,11 +1061,7 @@ export class Array extends Tracer {
             [x32, y32],
             { reduceAxis: true },
           );
-          x32.dispose();
-          y32.dispose();
-          const out16 = out32.astype(DType.Float16);
-          out32.dispose();
-          return [out16];
+          return [out32.astype(DType.Float16)];
         }
         return [
           Array.#naryCustom(
