@@ -1163,6 +1163,11 @@ export type JitOpts = {
    *   indices to bucket.
    */
   dynamicAxes?: boolean | Record<number, number[]>;
+  /**
+   * Output axes eligible for slicing back to original size when `dynamicAxes`
+   * is a map. Defaults to `dynamicAxes[0]` when `dynamicAxes` is an object.
+   */
+  dynamicOutputAxes?: number[];
 };
 
 export function makeJaxpr(
@@ -1292,11 +1297,22 @@ export function jit<F extends (...args: any[]) => any>(
     );
 
     if (axisBounds.size > 0) {
+      const allowedOutAxes = opts?.dynamicOutputAxes
+        ? new Set(opts.dynamicOutputAxes)
+        : opts?.dynamicAxes === true
+          ? null
+          : new Set(
+              (opts?.dynamicAxes as Record<number, number[]> | undefined)?.[0] ??
+                [],
+            );
       outs = outs.map((out) => {
         const aval = getAval(out);
         let needsSlice = false;
         const slicePairs: Pair[] = aval.shape.map((dim, ax) => {
-          const bound = axisBounds.get(ax);
+          const bound =
+            allowedOutAxes === null || allowedOutAxes.has(ax)
+              ? axisBounds.get(ax)
+              : undefined;
           if (
             bound &&
             bound.origSize < bound.bucketSize &&
