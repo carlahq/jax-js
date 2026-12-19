@@ -1,6 +1,5 @@
+import { type Device, numpy as np } from "@jax-js/jax";
 import { expect } from "vitest";
-
-import { type Device, numpy as np } from "../src/index";
 
 expect.extend({
   toBeAllclose(
