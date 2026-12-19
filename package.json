@@ -17,11 +17,6 @@
     "type": "git",
     "url": "git+https://github.com/ekzhang/jax-js.git"
   },
-  "carlaFork": {
-    "upstream": "ekzhang/jax-js",
-    "baseTag": "jax/v0.1.30",
-    "baseCommit": "8ff2f57c773831c0fac371ca1e13c9b40dc61d90"
-  },
   "type": "module",
   "files": [
     "/dist/*.{js,cjs,d.ts,d.cts}"
@@ -44,12 +39,58 @@
     "build": "tsdown",
     "build:watch": "TSDOWN_WATCH_MODE=1 tsdown",
     "check": "tsc",
-    "test": "vitest run"
+    "docs": "tsx typedoc.ts",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "lint": "eslint",
+    "test": "vitest",
+    "test:coverage": "vitest run --coverage && open coverage/index.html",
+    "prepublishOnly": "pnpm build",
+    "postpublish": "git tag jax/v$npm_package_version && git push --tags"
   },
   "devDependencies": {
-    "@webgpu/types": "0.1.69",
+    "@eslint/js": "^9.39.4",
+    "@types/debug": "^4.1.13",
+    "@vitest/browser-playwright": "^5.0.1",
+    "@vitest/coverage-v8": "^5.0.1",
+    "@webgpu/types": "^0.1.71",
+    "eslint": "^9.39.4",
+    "eslint-plugin-import": "^2.32.0",
+    "globals": "^17.6.0",
+    "playwright": "~1.61.0",
+    "prettier": "3.8.4",
+    "prettier-plugin-svelte": "4.1.1",
     "tsdown": "^0.22.3",
-    "typescript": "^5.7.3",
-    "vitest": "^4.1.12"
+    "tsx": "^4.22.4",
+    "typedoc": "^0.28.19",
+    "typedoc-theme-fresh": "^0.2.3",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.61.1",
+    "vitest": "^5.0.1"
+  },
+  "packageManager": "pnpm@11.24.0",
+  "engines": {
+    "pnpm": ">=10.0.0"
+  },
+  "prettier": {
+    "plugins": [
+      "prettier-plugin-svelte"
+    ],
+    "overrides": [
+      {
+        "files": [
+          "*.md"
+        ],
+        "options": {
+          "printWidth": 100
+        }
+      }
+    ],
+    "proseWrap": "always"
+  },
+  "carlaFork": {
+    "upstream": "ekzhang/jax-js",
+    "baseTag": "jax/v0.1.30",
+    "baseCommit": "8ff2f57c773831c0fac371ca1e13c9b40dc61d90"
   }
 }
