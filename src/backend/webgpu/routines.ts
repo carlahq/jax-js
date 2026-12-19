@@ -1361,6 +1361,7 @@ export interface MixedDotParams {
   rhsDtype: DType;
   outDtype: DType;
   rhsTransposed?: boolean;
+  biasDtype?: DType;
 }
 
 /**
@@ -1381,13 +1382,15 @@ export function createMixedDotShader(
     rhsDtype,
     outDtype,
     rhsTransposed = false,
+    biasDtype,
   } = params;
   const hasF16 = device.features.has("shader-f16");
   const needsEnableF16 =
     hasF16 &&
     (lhsDtype === DType.Float16 ||
       rhsDtype === DType.Float16 ||
-      outDtype === DType.Float16);
+      outDtype === DType.Float16 ||
+      biasDtype === DType.Float16);
 
   if (!hasF16 && outDtype === DType.Float16) {
     throw new Error("WebGPU device does not support shader-f16 feature");
@@ -1395,9 +1398,15 @@ export function createMixedDotShader(
 
   const lhsPacked = !hasF16 && lhsDtype === DType.Float16;
   const rhsPacked = !hasF16 && rhsDtype === DType.Float16;
+  const biasPacked = !hasF16 && biasDtype === DType.Float16;
 
   const lhsStorageTy = lhsPacked ? "u32" : dtypeToWgsl(lhsDtype, true);
   const rhsStorageTy = rhsPacked ? "u32" : dtypeToWgsl(rhsDtype, true);
+  const biasStorageTy = biasDtype
+    ? biasPacked
+      ? "u32"
+      : dtypeToWgsl(biasDtype, true)
+    : "";
   const outStorageTy = dtypeToWgsl(outDtype, true);
 
   const readLhs = (idxExpr: string) =>
@@ -1413,6 +1422,20 @@ export function createMixedDotShader(
       : rhsDtype === DType.Float16
         ? `f32(b[${idxExpr}])`
         : `b[${idxExpr}]`;
+
+  const readBias = (colExpr: string) =>
+    !biasDtype
+      ? ""
+      : biasPacked
+        ? ` + unpack2x16float(bias[u32(${colExpr}) >> 1u])[u32(${colExpr}) & 1u]`
+        : biasDtype === DType.Float16
+          ? ` + f32(bias[${colExpr}])`
+          : ` + bias[${colExpr}]`;
+
+  const biasBinding = biasDtype
+    ? `@group(0) @binding(2) var<storage, read> bias: array<${biasStorageTy}>;\n@group(0) @binding(3) var<storage, read_write> result: array<${outStorageTy}>;`
+    : `@group(0) @binding(2) var<storage, read_write> result: array<${outStorageTy}>;`;
+  const numInputs = biasDtype ? 3 : 2;
 
   const use4x4 =
     m >= 32 &&
@@ -1436,7 +1459,7 @@ ${needsEnableF16 ? "enable f16;\n" : ""}${headerWgsl}
 
 @group(0) @binding(0) var<storage, read> a: array<${lhsStorageTy}>;
 @group(0) @binding(1) var<storage, read> b: array<${rhsStorageTy}>;
-@group(0) @binding(2) var<storage, read_write> result: array<${outStorageTy}>;
+${biasBinding}
 
 const M: u32 = ${m}u;
 const K: u32 = ${k}u;
@@ -1524,10 +1547,10 @@ fn main(
     let row = m0 + r;
     if (row < M) {
       let base = outBatch + row * N + n0;
-      if (n0 + 0u < N) { result[base + 0u] = ${outDtype === DType.Float16 ? "f16(acc[r * 4u + 0u])" : "acc[r * 4u + 0u]"}; }
-      if (n0 + 16u < N) { result[base + 16u] = ${outDtype === DType.Float16 ? "f16(acc[r * 4u + 1u])" : "acc[r * 4u + 1u]"}; }
-      if (n0 + 32u < N) { result[base + 32u] = ${outDtype === DType.Float16 ? "f16(acc[r * 4u + 2u])" : "acc[r * 4u + 2u]"}; }
-      if (n0 + 48u < N) { result[base + 48u] = ${outDtype === DType.Float16 ? "f16(acc[r * 4u + 3u])" : "acc[r * 4u + 3u]"}; }
+      if (n0 + 0u < N) { let v = acc[r * 4u + 0u]${readBias("n0 + 0u")}; result[base + 0u] = ${outDtype === DType.Float16 ? "f16(v)" : "v"}; }
+      if (n0 + 16u < N) { let v = acc[r * 4u + 1u]${readBias("n0 + 16u")}; result[base + 16u] = ${outDtype === DType.Float16 ? "f16(v)" : "v"}; }
+      if (n0 + 32u < N) { let v = acc[r * 4u + 2u]${readBias("n0 + 32u")}; result[base + 32u] = ${outDtype === DType.Float16 ? "f16(v)" : "v"}; }
+      if (n0 + 48u < N) { let v = acc[r * 4u + 3u]${readBias("n0 + 48u")}; result[base + 48u] = ${outDtype === DType.Float16 ? "f16(v)" : "v"}; }
     }
   }
 }
@@ -1535,7 +1558,7 @@ fn main(
 
     return {
       code,
-      numInputs: 2,
+      numInputs,
       numOutputs: 1,
       hasUniform: false,
       passes: [{ grid: [gridX, gridY, gridZ] }],
@@ -1552,7 +1575,7 @@ ${needsEnableF16 ? "enable f16;\n" : ""}${headerWgsl}
 
 @group(0) @binding(0) var<storage, read> a: array<${lhsStorageTy}>;
 @group(0) @binding(1) var<storage, read> b: array<${rhsStorageTy}>;
-@group(0) @binding(2) var<storage, read_write> result: array<${outStorageTy}>;
+${biasBinding}
 
 const M: u32 = ${m}u;
 const K: u32 = ${k}u;
@@ -1600,14 +1623,15 @@ fn main(
 
   if (row < M && col < N) {
     let outIdx = batch * M * N + row * N + col;
-    result[outIdx] = ${outDtype === DType.Float16 ? "f16(acc)" : "acc"};
+    let v = acc${readBias("col")};
+    result[outIdx] = ${outDtype === DType.Float16 ? "f16(v)" : "v"};
   }
 }
 `.trim();
 
   return {
     code,
-    numInputs: 2,
+    numInputs,
     numOutputs: 1,
     hasUniform: false,
     passes: [{ grid: [gridX, gridY, gridZ] }],
@@ -1623,17 +1647,42 @@ export function tryCreateTiledDotShader(
   kernel: Kernel,
 ): ShaderInfo | null {
   const re = kernel.reduction;
-  if (!re || re.op !== AluOp.Add || kernel.nargs !== 2) return null;
+  if (!re || re.op !== AluOp.Add || (kernel.nargs !== 2 && kernel.nargs !== 3))
+    return null;
 
-  const isIdentityOrCast =
-    re.epilogue.op === AluOp.Variable ||
-    (re.epilogue.op === AluOp.Cast &&
-      re.epilogue.src[0].op === AluOp.Variable);
-  if (!isIdentityOrCast) return null;
-
-  if (kernel.exp.op !== AluOp.Mul) return null;
   const unwrap = (exp: AluExp): AluExp =>
     exp.op === AluOp.Cast ? exp.src[0] : exp;
+
+  let biasDtype: DType | undefined;
+  const ep = re.epilogue.op === AluOp.Cast ? re.epilogue.src[0] : re.epilogue;
+  if (kernel.nargs === 2) {
+    if (ep.op !== AluOp.Variable) return null;
+  } else {
+    if (ep.op !== AluOp.Add) return null;
+    const s0 = unwrap(ep.src[0]);
+    const s1 = unwrap(ep.src[1]);
+    const biasExp =
+      s0.op === AluOp.Variable && s1.op === AluOp.GlobalView
+        ? s1
+        : s1.op === AluOp.Variable && s0.op === AluOp.GlobalView
+          ? s0
+          : null;
+    if (!biasExp) return null;
+    const [bGid, bSt] = biasExp.arg as [
+      number,
+      { shape: number[]; views: { strides: number[]; offset: number; mask?: unknown }[] },
+    ];
+    if (bGid !== 2 || bSt.views.length !== 1) return null;
+    const bv = bSt.views[0];
+    if (bv.mask || bv.offset !== 0 || bv.strides.length < 1) return null;
+    if (bv.strides[bv.strides.length - 1] !== 1) return null;
+    for (let i = 0; i < bv.strides.length - 1; i++) {
+      if (bv.strides[i] !== 0) return null;
+    }
+    biasDtype = biasExp.dtype;
+  }
+
+  if (kernel.exp.op !== AluOp.Mul) return null;
   const e0 = unwrap(kernel.exp.src[0]);
   const e1 = unwrap(kernel.exp.src[1]);
   if (e0.op !== AluOp.GlobalView || e1.op !== AluOp.GlobalView) return null;
@@ -1697,6 +1746,7 @@ export function tryCreateTiledDotShader(
       rhsDtype: e1.dtype,
       outDtype: kernel.dtype,
       rhsTransposed: isRhsTransposed(s1),
+      biasDtype,
     });
   }
   return null;
