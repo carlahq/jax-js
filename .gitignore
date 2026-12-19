@@ -1,3 +1,14 @@
 node_modules/
+build/
 dist/
+docs/
+docs-json/
+.svelte-kit/
+
+.vscode/
+.claude/
 .DS_Store
+
+# Test files from vitest
+__screenshots__/
+coverage/

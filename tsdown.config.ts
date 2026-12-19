@@ -1,7 +1,10 @@
+import { readdir } from "node:fs/promises";
+
 import { defineConfig, type UserConfig } from "tsdown";
 
 const watchMode = process.env.TSDOWN_WATCH_MODE === "1";
 
+// Common options for all packages.
 const opts: UserConfig = {
   target: "es2025",
   deps: {
@@ -32,4 +35,11 @@ export default defineConfig([
     ...opts,
     watch: watchMode && "src",
   },
+
+  ...(await readdir("packages")).map((pkg) => ({
+    name: pkg,
+    ...opts,
+    cwd: `packages/${pkg}`,
+    watch: watchMode && `packages/${pkg}/src`, // Unaffected by cwd.
+  })),
 ] as UserConfig[]);
