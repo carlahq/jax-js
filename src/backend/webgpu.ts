@@ -16,7 +16,10 @@ import {
 import { mapAsyncRead } from "./webgpu/firefoxPoll";
 import { nullaryKernelSource } from "./webgpu/nullaryKernel";
 import { SyncReader } from "./webgpu/reader";
-import { createRoutineShader } from "./webgpu/routines";
+import {
+  createRoutineShader,
+  tryCreateTiledDotShader,
+} from "./webgpu/routines";
 import { maybeAcquireTracingSlot, recordTrace } from "./webgpu/tracing";
 
 interface ShaderDispatch extends ShaderInfo {
@@ -407,6 +410,9 @@ export class WebGPUBackend implements Backend {
 function pipelineSource(device: GPUDevice, kernel: Kernel): ShaderInfo {
   const nullaryKernel = nullaryKernelSource(device, kernel);
   if (nullaryKernel) return nullaryKernel;
+
+  const tiledDot = tryCreateTiledDotShader(device, kernel);
+  if (tiledDot) return tiledDot;
 
   const tune = tuneWebgpu(kernel);
   if (DEBUG >= 3) {

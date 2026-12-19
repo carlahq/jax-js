@@ -8,7 +8,7 @@ import {
   maxValueWgsl,
   ShaderInfo,
 } from "./codegen";
-import { DType, isFloatDtype } from "../../alu";
+import { AluExp, AluOp, DType, isFloatDtype, Kernel } from "../../alu";
 import { UnsupportedRoutineError } from "../../backend";
 import {
   Routine,
@@ -1484,6 +1484,94 @@ fn main(
     hasUniform: false,
     passes: [{ grid: [gridX, gridY, gridZ] }],
   };
+}
+
+/**
+ * Attempt to match a pure 2D/batched Dot kernel (Mul -> Reduce(Add)) and
+ * lower it to the tiled shared-memory `createMixedDotShader` on WebGPU.
+ */
+export function tryCreateTiledDotShader(
+  device: GPUDevice,
+  kernel: Kernel,
+): ShaderInfo | null {
+  const re = kernel.reduction;
+  if (!re || re.op !== AluOp.Add || kernel.nargs !== 2) return null;
+
+  const isIdentityOrCast =
+    re.epilogue.op === AluOp.Variable ||
+    (re.epilogue.op === AluOp.Cast &&
+      re.epilogue.src[0].op === AluOp.Variable);
+  if (!isIdentityOrCast) return null;
+
+  if (kernel.exp.op !== AluOp.Mul) return null;
+  const unwrap = (exp: AluExp): AluExp =>
+    exp.op === AluOp.Cast ? exp.src[0] : exp;
+  const e0 = unwrap(kernel.exp.src[0]);
+  const e1 = unwrap(kernel.exp.src[1]);
+  if (e0.op !== AluOp.GlobalView || e1.op !== AluOp.GlobalView) return null;
+
+  const [gid0, st0] = e0.arg as [number, { shape: number[]; views: { strides: number[]; offset: number; mask?: unknown }[] }];
+  const [gid1, st1] = e1.arg as [number, { shape: number[]; views: { strides: number[]; offset: number; mask?: unknown }[] }];
+  if (gid0 === gid1) return null;
+  if (st0.views.length !== 1 || st1.views.length !== 1) return null;
+  const v0 = st0.views[0];
+  const v1 = st1.views[0];
+  if (v0.mask || v1.mask || v0.offset !== 0 || v1.offset !== 0) return null;
+
+  const shape = st0.shape;
+  if (shape.length < 3 || st1.shape.length !== shape.length) return null;
+  const m = shape[shape.length - 3];
+  const n = shape[shape.length - 2];
+  const k = shape[shape.length - 1];
+  if (m < 16 || n < 16 || k < 32 || k !== re.size) return null;
+
+  const batches = prod(shape.slice(0, -3));
+  // Identify which operand is LHS [..., M, K] and which is RHS [..., K, N] or [..., N, K].
+  const s0 = v0.strides;
+  const s1 = v1.strides;
+  const isLhs = (strides: number[]) =>
+    strides[strides.length - 3] === k &&
+    strides[strides.length - 2] === 0 &&
+    strides[strides.length - 1] === 1;
+  const isRhsNormal = (strides: number[]) =>
+    strides[strides.length - 3] === 0 &&
+    strides[strides.length - 2] === 1 &&
+    strides[strides.length - 1] === n;
+  const isRhsTransposed = (strides: number[]) =>
+    strides[strides.length - 3] === 0 &&
+    strides[strides.length - 2] === k &&
+    strides[strides.length - 1] === 1;
+
+  // Only match contiguous non-broadcast batch dimensions when batches > 1.
+  const hasContiguousBatch = (strides: number[], matSize: number) => {
+    let expected = matSize;
+    for (let i = strides.length - 4; i >= 0; i--) {
+      if (shape[i] > 1 && strides[i] !== expected) return false;
+      expected *= shape[i];
+    }
+    return true;
+  };
+
+  if (
+    gid0 === 0 &&
+    gid1 === 1 &&
+    isLhs(s0) &&
+    (isRhsNormal(s1) || isRhsTransposed(s1)) &&
+    hasContiguousBatch(s0, m * k) &&
+    hasContiguousBatch(s1, k * n)
+  ) {
+    return createMixedDotShader(device, {
+      m,
+      k,
+      n,
+      batches,
+      lhsDtype: e0.dtype,
+      rhsDtype: e1.dtype,
+      outDtype: kernel.dtype,
+      rhsTransposed: isRhsTransposed(s1),
+    });
+  }
+  return null;
 }
 
 export function createRoutineShader(
