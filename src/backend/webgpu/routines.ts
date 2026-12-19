@@ -1495,10 +1495,17 @@ fn main(
     var aWord = vec4<f32>(0.0);
     if (am < M) {
       let aRow = aBatch + am * K;
-      if (ak + 0u < K) { aWord[0u] = ${readLhs("aRow + ak + 0u")}; }
+      ${
+        lhsPacked && k % 4 === 0
+          ? `if (ak + 3u < K) {
+        let aOff = (aRow + ak) >> 1u;
+        aWord = vec4<f32>(unpack2x16float(a[aOff]), unpack2x16float(a[aOff + 1u]));
+      }`
+          : `if (ak + 0u < K) { aWord[0u] = ${readLhs("aRow + ak + 0u")}; }
       if (ak + 1u < K) { aWord[1u] = ${readLhs("aRow + ak + 1u")}; }
       if (ak + 2u < K) { aWord[2u] = ${readLhs("aRow + ak + 2u")}; }
-      if (ak + 3u < K) { aWord[3u] = ${readLhs("aRow + ak + 3u")}; }
+      if (ak + 3u < K) { aWord[3u] = ${readLhs("aRow + ak + 3u")}; }`
+      }
     }
     tileA[ar][ac4] = aWord;
 
@@ -1508,10 +1515,17 @@ fn main(
     let bk = kBase + br4 * 4u;
     var bWord = vec4<f32>(0.0);
     if (bn < N) {
-      if (bk + 0u < K) { bWord[0u] = ${readRhs(rhsTransposed ? "bBatch + bn * K + bk + 0u" : "bBatch + (bk + 0u) * N + bn")}; }
+      ${
+        rhsPacked && rhsTransposed && k % 4 === 0
+          ? `if (bk + 3u < K) {
+        let bOff = (bBatch + bn * K + bk) >> 1u;
+        bWord = vec4<f32>(unpack2x16float(b[bOff]), unpack2x16float(b[bOff + 1u]));
+      }`
+          : `if (bk + 0u < K) { bWord[0u] = ${readRhs(rhsTransposed ? "bBatch + bn * K + bk + 0u" : "bBatch + (bk + 0u) * N + bn")}; }
       if (bk + 1u < K) { bWord[1u] = ${readRhs(rhsTransposed ? "bBatch + bn * K + bk + 1u" : "bBatch + (bk + 1u) * N + bn")}; }
       if (bk + 2u < K) { bWord[2u] = ${readRhs(rhsTransposed ? "bBatch + bn * K + bk + 2u" : "bBatch + (bk + 2u) * N + bn")}; }
-      if (bk + 3u < K) { bWord[3u] = ${readRhs(rhsTransposed ? "bBatch + bn * K + bk + 3u" : "bBatch + (bk + 3u) * N + bn")}; }
+      if (bk + 3u < K) { bWord[3u] = ${readRhs(rhsTransposed ? "bBatch + bn * K + bk + 3u" : "bBatch + (bk + 3u) * N + bn")}; }`
+      }
     }
     tileB[2u * br4][bc] = bWord.xy;
     tileB[2u * br4 + 1u][bc] = bWord.zw;
