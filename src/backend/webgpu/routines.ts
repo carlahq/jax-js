@@ -1364,6 +1364,22 @@ export interface MixedDotParams {
   biasDtype?: DType;
 }
 
+/** Split row tiles across z when a large matrix would otherwise exceed the
+ * device's per-dimension workgroup limit. The shader decodes the same mapping. */
+function tiledDotGrid(device: GPUDevice, m: number, n: number, batches: number, tile: number) {
+  const maxGrid = device.limits?.maxComputeWorkgroupsPerDimension ?? 65_535;
+  const gridX = Math.ceil(n / tile);
+  const rowTiles = Math.ceil(m / tile);
+  const batchCount = Math.max(1, batches);
+  const rowGroups = Math.max(1, Math.ceil(rowTiles / maxGrid));
+  const gridY = Math.min(rowTiles, maxGrid);
+  const gridZ = batchCount * rowGroups;
+  if (gridX > maxGrid || gridZ > maxGrid) {
+    throw new Error(`WebGPU tiled dot grid exceeds device limits: ${gridX}x${gridY}x${gridZ} (max ${maxGrid})`);
+  }
+  return { gridX, gridY, gridZ, maxGridY: maxGrid, batchCount };
+}
+
 /**
  * Generate a tiled shared-memory MatMul shader supporting f16 weight tensors
  * unpacked to f32 in shared memory/registers with f32 accumulation.
@@ -1450,9 +1466,7 @@ export function createMixedDotShader(
     const BN = 64;
     const BK = 16;
     const K_VECS = BK / 4; // 4
-    const gridX = Math.ceil(n / BN);
-    const gridY = Math.ceil(m / BM);
-    const gridZ = Math.max(1, batches);
+    const { gridX, gridY, gridZ, maxGridY, batchCount } = tiledDotGrid(device, m, n, batches, BM);
 
     const code = `
 ${needsEnableF16 ? "enable f16;\n" : ""}${headerWgsl}
@@ -1477,8 +1491,9 @@ fn main(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-  let batch = wg.z;
-  let mBase = wg.y * BM;
+  let batch = wg.z % ${batchCount}u;
+  let rowGroup = wg.z / ${batchCount}u;
+  let mBase = (wg.y + rowGroup * ${maxGridY}u) * BM;
   let nBase = wg.x * BN;
   let li = lid.y * 16u + lid.x;
   let aBatch = batch * M * K;
@@ -1580,9 +1595,7 @@ fn main(
   }
 
   const TILE = 16;
-  const gridX = Math.ceil(n / TILE);
-  const gridY = Math.ceil(m / TILE);
-  const gridZ = Math.max(1, batches);
+  const { gridX, gridY, gridZ, maxGridY, batchCount } = tiledDotGrid(device, m, n, batches, TILE);
 
   const code = `
 ${needsEnableF16 ? "enable f16;\n" : ""}${headerWgsl}
@@ -1604,8 +1617,9 @@ fn main(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-  let batch = wg.z;
-  let row = wg.y * TILE + lid.y;
+  let batch = wg.z % ${batchCount}u;
+  let rowGroup = wg.z / ${batchCount}u;
+  let row = (wg.y + rowGroup * ${maxGridY}u) * TILE + lid.y;
   let col = wg.x * TILE + lid.x;
   let aBatch = batch * M * K;
   let bBatch = batch * K * N;

@@ -161,3 +161,31 @@ test("createMixedDotShader generates f16 weight unpacking with f32 accumulation"
   expect(shaderPacked.code).toContain("var<storage, read> b: array<u32>;");
   expect(shaderPacked.code).toContain("unpack2x16float");
 });
+
+test("createMixedDotShader splits large row grids without exceeding device limits", () => {
+  const device = {
+    features: new Set<string>(),
+    limits: {
+      maxComputeWorkgroupsPerDimension: 4,
+      maxComputeWorkgroupSizeX: 16,
+      maxComputeWorkgroupSizeY: 16,
+      maxComputeInvocationsPerWorkgroup: 256,
+    },
+  } as unknown as GPUDevice;
+  const shader = createMixedDotShader(device, {
+    m: 128, k: 32, n: 16, batches: 2,
+    lhsDtype: DType.Float32, rhsDtype: DType.Float32, outDtype: DType.Float32,
+  });
+  expect(shader.passes[0]!.grid).toEqual([1, 4, 4]);
+  expect(shader.code).toContain("rowGroup");
+  const wideShader = createMixedDotShader(device, {
+    m: 512, k: 32, n: 32, batches: 2,
+    lhsDtype: DType.Float32, rhsDtype: DType.Float32, outDtype: DType.Float32,
+  });
+  expect(wideShader.passes[0]!.grid).toEqual([1, 4, 4]);
+  expect(wideShader.code).toContain("rowGroup");
+  expect(() => createMixedDotShader(device, {
+    m: 128, k: 32, n: 16, batches: 5,
+    lhsDtype: DType.Float32, rhsDtype: DType.Float32, outDtype: DType.Float32,
+  })).toThrow("WebGPU tiled dot grid exceeds device limits");
+});
