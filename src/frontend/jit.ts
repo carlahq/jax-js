@@ -443,6 +443,21 @@ export function executeScan(
 
 const jitCompileCache = new Map<string, JitProgram>();
 
+/** Number of process-lifetime compiled programs currently cached. */
+export function jitCompileCacheSize(): number {
+  return jitCompileCache.size;
+}
+
+/**
+ * Drop compiled-program cache entries after all users have been disposed and
+ * GPU work has drained. Existing programs remain valid; later calls recompile.
+ */
+export function clearJitCompileCache(): number {
+  const count = jitCompileCache.size;
+  jitCompileCache.clear();
+  return count;
+}
+
 export function jitCompile(backend: Backend, jaxpr: Jaxpr): JitProgram {
   const cacheKey = backend.type + "," + FpHash.hash(jaxpr);
 

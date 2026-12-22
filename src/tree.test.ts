@@ -1,6 +1,7 @@
 import { expect, suite, test } from "vitest";
 
-import { flatten, JsTreeDef, map, NodeType, unflatten } from "./tree";
+import { dispose, flatten, JsTreeDef, map, NodeType, ref, unflatten } from "./tree";
+import { Tracer } from "./frontend/core";
 
 suite("JsTreeDef.toString()", () => {
   test("should return '*' for a leaf", () => {
@@ -147,6 +148,21 @@ suite("JsTreeDef.equals()", () => {
 
     expect(treedef1.equals(treedef2)).toBe(false);
     expect(treedef1.equals(treedef3)).toBe(false);
+  });
+});
+
+suite("tensor ownership for null-prototype maps", () => {
+  test("traverses null-prototype weight maps", () => {
+    const tensor = Object.create(Tracer.prototype) as any;
+    tensor.refCount = 1;
+    Object.defineProperty(tensor, 'ref', { get() { this.refCount++; return this; } });
+    tensor.dispose = function () { this.refCount--; };
+    const tree = Object.assign(Object.create(null), { tensor });
+    expect(ref(tree).tensor.refCount).toBe(2);
+    dispose(tree);
+    expect(tensor.refCount).toBe(1);
+    dispose(tree);
+    expect(tensor.refCount).toBe(0);
   });
 });
 

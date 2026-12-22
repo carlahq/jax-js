@@ -1341,7 +1341,9 @@ export function jit<F extends (...args: any[]) => any>(
   }) as OwnedFunction<F>;
 
   result.dispose = () => {
-    for (const { jaxpr } of cache.values()) {
+    const entries = [...cache.values()];
+    cache.clear();
+    for (const { jaxpr } of entries) {
       jaxpr.dispose();
     }
   };

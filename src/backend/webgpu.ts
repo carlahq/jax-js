@@ -419,6 +419,19 @@ export class WebGPUBackend implements Backend {
     this.#bindGroupCache.clear();
   }
 
+  /**
+   * Reclaim compiled-cache references only after compilation and GPU work are
+   * quiesced. WebGPU pipelines have no general destroy operation; clearing the
+   * maps releases the backend's strong references without invalidating live
+   * executables.
+   */
+  async releaseCompiledCaches(): Promise<void> {
+    const pending = [...this.pipelines.inProgress.values()];
+    if (pending.length) await Promise.allSettled(pending);
+    this.pipelines.clear();
+    this.releasePooledBuffers();
+  }
+
   copySlice(
     src: Slot,
     srcOffset: number,
@@ -1139,9 +1152,16 @@ class ShaderPipelineCache {
 
     // This could race against getSync(), but it's okay since shader pipeline
     // creation is deterministic + idempotent.
-    const pipeline = await promise;
-    this.cache.set(shader.code, pipeline);
-    return pipeline;
+    try {
+      const pipeline = await promise;
+      if (this.inProgress.get(shader.code) === promise) {
+        this.inProgress.delete(shader.code);
+        this.cache.set(shader.code, pipeline);
+      }
+      return pipeline;
+    } finally {
+      if (this.inProgress.get(shader.code) === promise) this.inProgress.delete(shader.code);
+    }
   }
 
   prepareSync(shader: ShaderInfo): GPUComputePipeline {
@@ -1172,6 +1192,11 @@ class ShaderPipelineCache {
     });
     this.cache.set(shader.code, pipeline);
     return pipeline;
+  }
+
+  clear(): void {
+    if (this.inProgress.size) throw new Error('Cannot clear WebGPU pipelines while compilation is pending');
+    this.cache.clear();
   }
 }
 

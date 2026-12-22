@@ -106,7 +106,7 @@ function _flatten<T>(tree: JsTree<T>, leaves: T[]): JsTreeDef {
   } else if (
     typeof tree === "object" &&
     tree !== null &&
-    tree.constructor === Object // Needed to avoid treating Array as an object.
+    (tree.constructor === Object || Object.getPrototypeOf(tree) === null) // Needed to avoid treating Array as an object.
   ) {
     const [keys, values] = unzip2(Object.entries(tree));
     const childTrees = values.map((c) => _flatten(c, leaves));

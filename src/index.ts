@@ -70,6 +70,8 @@ export {
   tree,
 };
 
+export { clearJitCompileCache, jitCompileCacheSize } from "./frontend/jit";
+
 /** @namespace */
 export const profiler = {
   startTrace,
